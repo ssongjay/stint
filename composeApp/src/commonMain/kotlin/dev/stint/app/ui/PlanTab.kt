@@ -435,12 +435,13 @@ private fun PlanningClock(
 
 @Composable
 private fun PeriodSwitch(selected: PlanPeriod, onSelect: (PlanPeriod) -> Unit) {
-    Row(Modifier.selectableGroup().clip(RoundedCornerShape(9.dp)).background(PaperDeep).padding(3.dp)) {
+    val colors = MaterialTheme.colorScheme
+    Row(Modifier.selectableGroup().clip(RoundedCornerShape(9.dp)).background(colors.surfaceVariant).padding(3.dp)) {
         PlanPeriod.entries.forEach { period ->
             val chosen = period == selected
             Row(
                 Modifier.heightIn(min = 44.dp).clip(RoundedCornerShape(7.dp))
-                    .background(if (chosen) PaperRaised else Color.Transparent)
+                    .background(if (chosen) colors.surface else Color.Transparent)
                     .clickable(role = Role.RadioButton) { onSelect(period) }
                     .padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,

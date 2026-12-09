@@ -679,13 +679,14 @@ internal fun primaryTimerActionLabel(
 
 @Composable
 private fun ModeSwitch(mode: TimerMode, onMode: (TimerMode) -> Unit) {
-    Row(Modifier.clip(RoundedCornerShape(50)).background(PaperDeep).padding(3.dp)) {
+    val colors = MaterialTheme.colorScheme
+    Row(Modifier.clip(RoundedCornerShape(50)).background(colors.surfaceVariant).padding(3.dp)) {
         listOf(TimerMode.COUNTDOWN to "카운트다운", TimerMode.STOPWATCH to "스톱워치").forEach { (value, label) ->
             TextButton(
                 onClick = { onMode(value) },
                 modifier = Modifier.height(48.dp),
                 colors = ButtonDefaults.textButtonColors(
-                    containerColor = if (mode == value) PaperRaised else androidx.compose.ui.graphics.Color.Transparent,
+                    containerColor = if (mode == value) colors.surface else androidx.compose.ui.graphics.Color.Transparent,
                     contentColor = if (mode == value) Ink else InkMuted,
                 ),
                 shape = RoundedCornerShape(50),

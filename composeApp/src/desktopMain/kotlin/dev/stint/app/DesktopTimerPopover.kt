@@ -68,8 +68,8 @@ import dev.stint.app.ui.formatDuration
 import dev.stint.app.ui.parseSubjectColor
 import dev.stint.app.ui.TimerClockVisual
 import dev.stint.app.ui.WorkbenchTheme
-import dev.stint.app.ui.canvasColor
 import dev.stint.shared.ClientController
+import dev.stint.shared.ClientState
 import dev.stint.shared.ConnectionStatus
 import dev.stint.shared.TimerClockStyle
 import dev.stint.shared.TimerMode
@@ -192,8 +192,9 @@ internal fun DesktopTimerPopover(
             window.requestFocus()
             window.toFront()
         }
-        WorkbenchTheme {
-            TimerPopoverContent(controller, onDismiss, onOpen, onQuit, selectedSubjectId, onSelectSubject)
+        val state by controller.state.collectAsState()
+        WorkbenchTheme(background = state.background) {
+            TimerPopoverContent(controller, state, onDismiss, onOpen, onQuit, selectedSubjectId, onSelectSubject)
         }
     }
 }
@@ -201,13 +202,13 @@ internal fun DesktopTimerPopover(
 @Composable
 private fun TimerPopoverContent(
     controller: ClientController,
+    state: ClientState,
     onDismiss: () -> Unit,
     onOpen: () -> Unit,
     onQuit: () -> Unit,
     selectedSubjectId: String?,
     onSelectSubject: (String) -> Unit,
 ) {
-    val state by controller.state.collectAsState()
     val snapshot = state.snapshot
     val timer = snapshot?.timer ?: TimerState()
     val idle = timer.status == TimerStatus.IDLE
@@ -237,7 +238,7 @@ private fun TimerPopoverContent(
     Surface(
         modifier = Modifier.fillMaxSize().padding(5.dp),
         shape = RoundedCornerShape(22.dp),
-        color = state.background.canvasColor(),
+        color = MaterialTheme.colorScheme.background,
         contentColor = Ink,
         border = BorderStroke(1.dp, Rule.copy(alpha = .8f)),
         shadowElevation = 10.dp,

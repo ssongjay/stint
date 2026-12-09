@@ -185,13 +185,14 @@ internal fun StatisticsTab(
 
 @Composable
 private fun PeriodSwitch(period: RecordPeriod, onSelect: (RecordPeriod) -> Unit) {
-    Row(Modifier.clip(RoundedCornerShape(50)).background(PaperDeep).padding(3.dp)) {
+    val colors = MaterialTheme.colorScheme
+    Row(Modifier.clip(RoundedCornerShape(50)).background(colors.surfaceVariant).padding(3.dp)) {
         RecordPeriod.entries.forEach { value ->
             TextButton(
                 onClick = { onSelect(value) },
                 modifier = Modifier.height(48.dp),
                 colors = androidx.compose.material3.ButtonDefaults.textButtonColors(
-                    containerColor = if (value == period) PaperRaised else Color.Transparent,
+                    containerColor = if (value == period) colors.surface else Color.Transparent,
                     contentColor = if (value == period) Ink else InkMuted,
                 ),
                 shape = RoundedCornerShape(50),
@@ -219,7 +220,7 @@ private fun FilterChip(label: String, selected: Boolean, onClick: () -> Unit) {
     Box(
         Modifier
             .clip(RoundedCornerShape(50))
-            .background(if (selected) Ink else PaperDeep)
+            .background(if (selected) Ink else MaterialTheme.colorScheme.surfaceVariant)
             .clickable(onClick = onClick)
             .heightIn(min = 48.dp)
             .padding(horizontal = 14.dp, vertical = 10.dp),

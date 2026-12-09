@@ -43,6 +43,9 @@ private val WorkbenchColors = lightColorScheme(
     onSurface = Ink,
     surfaceVariant = PaperDeep,
     onSurfaceVariant = InkMuted,
+    surfaceTint = PaperRaised,
+    surfaceContainer = PaperRaised,
+    surfaceContainerHigh = PaperRaised,
     outline = Rule,
     outlineVariant = Rule.copy(alpha = 0.58f),
     error = ErrorRed,
@@ -54,7 +57,14 @@ internal fun AppBackground.canvasColor(): Color = when (this) {
     AppBackground.WHITE -> Color.White
 }
 
-private val WhiteWorkbenchColors = WorkbenchColors.copy(background = AppBackground.WHITE.canvasColor())
+private val WhiteWorkbenchColors = WorkbenchColors.copy(
+    background = Color.White,
+    surface = Color.White,
+    surfaceVariant = Color(0xFFF0F2F0),
+    surfaceTint = Color.White,
+    surfaceContainer = Color.White,
+    surfaceContainerHigh = Color.White,
+)
 
 @Composable
 private fun workbenchTypography(): Typography {

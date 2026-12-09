@@ -539,7 +539,6 @@ private fun ObservationEditorDialog(
             ) { Text(if (saving) "저장 중" else "저장") }
         },
         dismissButton = { OutlinedButton(onClick = ::requestClose, enabled = !saving) { Text("취소") } },
-        containerColor = PaperRaised,
     )
 
     if (showDiscard) {
@@ -549,7 +548,6 @@ private fun ObservationEditorDialog(
             text = { Text("저장하지 않은 내용이 있어요.") },
             confirmButton = { TextButton(onClick = onClose) { Text("버리고 닫기", color = ErrorRed) } },
             dismissButton = { TextButton(onClick = { showDiscard = false }) { Text("계속 작성") } },
-            containerColor = PaperRaised,
         )
     }
     if (showDelete) {
@@ -565,7 +563,6 @@ private fun ObservationEditorDialog(
                 }, enabled = canSave) { Text("삭제", color = ErrorRed) }
             },
             dismissButton = { TextButton(onClick = { showDelete = false }) { Text("취소") } },
-            containerColor = PaperRaised,
         )
     }
 }
@@ -575,7 +572,8 @@ private fun TimeSlotPicker(minuteOfDay: Int, onChange: (Int) -> Unit) {
     val hour = minuteOfDay / 60
     val minute = minuteOfDay % 60
     var chooseHour by remember { mutableStateOf(false) }
-    Column(Modifier.clip(RoundedCornerShape(8.dp)).background(PaperDeep).padding(8.dp)) {
+    val colors = MaterialTheme.colorScheme
+    Column(Modifier.clip(RoundedCornerShape(8.dp)).background(colors.surfaceVariant).padding(8.dp)) {
         Box(Modifier.align(Alignment.CenterHorizontally)) {
             OutlinedButton(onClick = { chooseHour = true }) { Text("${hour}시 선택") }
             DropdownMenu(expanded = chooseHour, onDismissRequest = { chooseHour = false }, modifier = Modifier.heightIn(max = 280.dp)) {
@@ -593,7 +591,7 @@ private fun TimeSlotPicker(minuteOfDay: Int, onChange: (Int) -> Unit) {
                     TextButton(
                         onClick = { onChange(hour * 60 + minuteChoice) },
                         colors = ButtonDefaults.textButtonColors(
-                            containerColor = if (minuteChoice == minute) PaperRaised else androidx.compose.ui.graphics.Color.Transparent,
+                            containerColor = if (minuteChoice == minute) colors.surface else androidx.compose.ui.graphics.Color.Transparent,
                         ),
                         modifier = Modifier.semantics { contentDescription = "${minuteChoice}분 선택" },
                     ) { Text(minuteChoice.toString().padStart(2, '0')) }
