@@ -4,8 +4,13 @@ import dev.stint.shared.ApiError
 import dev.stint.shared.ConnectionSettings
 import dev.stint.shared.ConnectionStatus
 import dev.stint.shared.DayPlan
+import dev.stint.shared.FocusSession
 import dev.stint.shared.HourPlan
+import dev.stint.shared.JournalChange
+import dev.stint.shared.JournalDay
+import dev.stint.shared.JournalMutationRequest
 import dev.stint.shared.LocalStore
+import dev.stint.shared.Observation
 import dev.stint.shared.PlanCycle
 import dev.stint.shared.SaveHourPlanRequest
 import dev.stint.shared.SaveSubjectRequest
@@ -14,6 +19,7 @@ import dev.stint.shared.Subject
 import dev.stint.shared.TimerState
 import dev.stint.shared.TimerStatus
 import dev.stint.shared.TimerClockStyle
+import dev.stint.shared.TimerMode
 import dev.stint.shared.TimerPhase
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
@@ -25,6 +31,7 @@ import io.ktor.client.request.HttpRequestData
 import io.ktor.client.request.HttpResponseData
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import io.ktor.http.content.OutgoingContent
@@ -1062,6 +1069,239 @@ class StintControllerTest {
             assertEquals(second, controller.state.value.planning.day)
         } finally {
             releaseSave.complete(Unit)
+            controller.close()
+        }
+    }
+
+    @Test
+    fun `journal mutation acknowledges only after the saved day is reloaded`() = runBlocking {
+        val date = "2026-12-09"
+        val zoneId = "Asia/Seoul"
+        val initialSnapshot = snapshot(1_000L, 1).copy(journalRevision = 1)
+        val initialDay = JournalDay(date, 1, emptyList(), emptyList(), emptyList())
+        val change = JournalChange.SaveObservation("observation-1", 910, "과제를 열었지만 막막했다")
+        val savedDay = JournalDay(
+            date,
+            2,
+            listOf(Observation("observation-1", 910, 1_100L, "과제를 열었지만 막막했다")),
+            emptyList(),
+            emptyList(),
+        )
+        var journalReads = 0
+        var mutation: JournalMutationRequest? = null
+        val controller = StintController(
+            client = client { request ->
+                when {
+                    request.url.encodedPath.endsWith("/v1/snapshot") -> jsonResponse(initialSnapshot)
+                    request.url.encodedPath.endsWith("/v1/journal/$date") && request.method == HttpMethod.Put -> {
+                        mutation = json.decodeFromString(request.body.text())
+                        jsonResponse(initialSnapshot.copy(revision = 2, journalRevision = 2))
+                    }
+                    request.url.encodedPath.endsWith("/v1/journal/$date") -> {
+                        journalReads += 1
+                        jsonResponse(if (journalReads == 1) initialDay else savedDay)
+                    }
+                    else -> error("Unexpected request ${request.method} ${request.url}")
+                }
+            },
+            localStore = FakeStore(settings(), initialSnapshot),
+            clock = { 1_000L },
+            newId = { "journal-command" },
+            realtimeEnabled = false,
+        )
+        try {
+            withTimeout(2_000) { controller.state.first { it.connection == ConnectionStatus.CONNECTED } }
+            controller.selectJournalDate(date, zoneId)
+            withTimeout(2_000) { controller.state.first { it.journal.day == initialDay } }
+
+            controller.saveJournalChange(date, zoneId, change, 1)
+            val completed = withTimeout(2_000) {
+                controller.state.first { it.journal.lastSavedChange == change }
+            }
+
+            assertEquals(savedDay, completed.journal.day)
+            assertEquals(change, mutation?.change)
+            assertEquals(1L, mutation?.expectedJournalRevision)
+            assertTrue(mutation != null)
+            assertFalse(completed.journal.saving)
+            assertNull(completed.journal.error)
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun `rejected journal mutation keeps the editor unacknowledged`() = runBlocking {
+        val date = "2026-12-09"
+        val zoneId = "Asia/Seoul"
+        val initialSnapshot = snapshot(1_000L, 1).copy(journalRevision = 1)
+        val initialDay = JournalDay(date, 1, emptyList(), emptyList(), emptyList())
+        val change = JournalChange.SaveObservation("observation-1", 910, "기록")
+        val controller = StintController(
+            client = client { request ->
+                when {
+                    request.url.encodedPath.endsWith("/v1/snapshot") -> jsonResponse(initialSnapshot)
+                    request.url.encodedPath.endsWith("/v1/journal/$date") && request.method == HttpMethod.Put ->
+                        jsonResponse(ApiError("invalid_request", "기록 내용을 확인해 주세요."), HttpStatusCode.BadRequest)
+                    request.url.encodedPath.endsWith("/v1/journal/$date") -> jsonResponse(initialDay)
+                    else -> error("Unexpected request ${request.method} ${request.url}")
+                }
+            },
+            localStore = FakeStore(settings(), initialSnapshot),
+            clock = { 1_000L },
+            newId = { "journal-command" },
+            realtimeEnabled = false,
+        )
+        try {
+            withTimeout(2_000) { controller.state.first { it.connection == ConnectionStatus.CONNECTED } }
+            controller.selectJournalDate(date, zoneId)
+            withTimeout(2_000) { controller.state.first { it.journal.day == initialDay } }
+
+            controller.saveJournalChange(date, zoneId, change, 1)
+            val failed = withTimeout(2_000) { controller.state.first { it.journal.error != null } }
+
+            assertEquals("기록 내용을 확인해 주세요.", failed.journal.error)
+            assertNull(failed.journal.lastSavedChange)
+            assertEquals(initialDay, failed.journal.day)
+            assertFalse(failed.journal.saving)
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun `retry after a saved journal reload failure reconciles by stable observation id`() = runBlocking {
+        val date = "2026-12-09"
+        val zoneId = "Asia/Seoul"
+        val initialSnapshot = snapshot(1_000L, 1).copy(journalRevision = 1)
+        val savedSnapshot = initialSnapshot.copy(revision = 2, journalRevision = 2)
+        val initialDay = JournalDay(date, 1, emptyList(), emptyList(), emptyList())
+        val change = JournalChange.SaveObservation("stable-observation", 910, "막막해서 잠시 멈췄다")
+        val savedDay = JournalDay(
+            date,
+            2,
+            listOf(Observation("stable-observation", 910, 1_100L, "막막해서 잠시 멈췄다")),
+            emptyList(),
+            emptyList(),
+        )
+        var reads = 0
+        var writes = 0
+        val writtenIds = mutableListOf<String>()
+        val controller = StintController(
+            client = client { request ->
+                when {
+                    request.url.encodedPath.endsWith("/v1/snapshot") -> jsonResponse(initialSnapshot)
+                    request.url.encodedPath.endsWith("/v1/journal/$date") && request.method == HttpMethod.Put -> {
+                        writes += 1
+                        val body = json.decodeFromString<JournalMutationRequest>(request.body.text())
+                        writtenIds += (body.change as JournalChange.SaveObservation).id
+                        if (writes == 1) {
+                            jsonResponse(savedSnapshot)
+                        } else {
+                            jsonResponse(
+                                ApiError("revision_conflict", "changed", savedSnapshot),
+                                HttpStatusCode.Conflict,
+                            )
+                        }
+                    }
+                    request.url.encodedPath.endsWith("/v1/journal/$date") -> {
+                        reads += 1
+                        when (reads) {
+                            1 -> jsonResponse(initialDay)
+                            2 -> throw TestTimeout()
+                            else -> jsonResponse(savedDay)
+                        }
+                    }
+                    else -> error("Unexpected request ${request.method} ${request.url}")
+                }
+            },
+            localStore = FakeStore(settings(), initialSnapshot),
+            clock = { 1_000L },
+            newId = { "journal-command-$writes" },
+            realtimeEnabled = false,
+        )
+        try {
+            withTimeout(2_000) { controller.state.first { it.connection == ConnectionStatus.CONNECTED } }
+            controller.selectJournalDate(date, zoneId)
+            withTimeout(2_000) { controller.state.first { it.journal.day == initialDay } }
+
+            controller.saveJournalChange(date, zoneId, change, 1)
+            withTimeout(2_000) { controller.state.first { it.journal.error?.contains("저장됐지만") == true } }
+            controller.saveJournalChange(date, zoneId, change, 1)
+            val reconciled = withTimeout(2_000) {
+                controller.state.first { it.journal.lastSavedChange == change }
+            }
+
+            assertEquals(savedDay, reconciled.journal.day)
+            assertEquals(listOf("stable-observation", "stable-observation"), writtenIds)
+            assertEquals(2, writes)
+            assertFalse(reconciled.journal.saving)
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun `domain change during journal load triggers a follow up read`() = runBlocking {
+        val date = "2026-12-09"
+        val zoneId = "Asia/Seoul"
+        val originalSession = FocusSession(
+            id = "session-1",
+            subjectId = "study",
+            startedAtEpochMs = 1_000L,
+            endedAtEpochMs = 2_000L,
+            durationSeconds = 1,
+            mode = TimerMode.COUNTDOWN,
+        )
+        val updatedSession = originalSession.copy(memo = "집중 전보다 마음이 가벼워졌다")
+        val initialSnapshot = snapshot(1_000L, 1).copy(journalRevision = 1, sessions = listOf(originalSession))
+        val updatedSnapshot = initialSnapshot.copy(
+            serverNowEpochMs = 1_100L,
+            revision = 2,
+            sessions = listOf(updatedSession),
+        )
+        val staleDay = JournalDay(date, 1, emptyList(), emptyList(), listOf(originalSession))
+        val currentDay = staleDay.copy(sessions = listOf(updatedSession))
+        val firstReadStarted = CompletableDeferred<Unit>()
+        val releaseFirstRead = CompletableDeferred<Unit>()
+        var reads = 0
+        val controller = StintController(
+            client = client { request ->
+                when {
+                    request.url.encodedPath.endsWith("/v1/snapshot") -> jsonResponse(initialSnapshot)
+                    request.url.encodedPath.endsWith("/v1/sessions/session-1/memo") -> jsonResponse(updatedSnapshot)
+                    request.url.encodedPath.endsWith("/v1/journal/$date") -> {
+                        reads += 1
+                        if (reads == 1) {
+                            firstReadStarted.complete(Unit)
+                            releaseFirstRead.await()
+                            jsonResponse(staleDay)
+                        } else {
+                            jsonResponse(currentDay)
+                        }
+                    }
+                    else -> error("Unexpected request ${request.method} ${request.url}")
+                }
+            },
+            localStore = FakeStore(settings(), initialSnapshot),
+            clock = { 1_000L },
+            newId = { "domain-change" },
+            realtimeEnabled = false,
+        )
+        try {
+            withTimeout(2_000) { controller.state.first { it.connection == ConnectionStatus.CONNECTED } }
+            controller.selectJournalDate(date, zoneId)
+            withTimeout(2_000) { firstReadStarted.await() }
+
+            controller.saveMemo("session-1", updatedSession.memo)
+            withTimeout(2_000) { controller.state.first { it.snapshot?.revision == 2L } }
+            releaseFirstRead.complete(Unit)
+            val refreshed = withTimeout(2_000) { controller.state.first { it.journal.day == currentDay } }
+
+            assertEquals(2, reads)
+            assertEquals(updatedSession.memo, refreshed.journal.day?.sessions?.single()?.memo)
+        } finally {
+            releaseFirstRead.complete(Unit)
             controller.close()
         }
     }

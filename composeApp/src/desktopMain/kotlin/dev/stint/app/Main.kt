@@ -1,5 +1,6 @@
 package dev.stint.app
 
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -7,13 +8,19 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import dev.stint.app.client.StintController
+import dev.stint.app.ui.LocalWindowBackAction
 import dev.stint.app.ui.StintApp
+import dev.stint.app.ui.WindowBackAction
 import dev.stint.shared.TimerStatus
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
@@ -97,6 +104,7 @@ private fun stintApplication() = application {
         )
     }
 
+    val windowBackAction = remember { WindowBackAction() }
     Window(
         visible = windowVisible,
         onCloseRequest = {
@@ -105,14 +113,19 @@ private fun stintApplication() = application {
         },
         title = "Stint",
         state = windowState,
+        onKeyEvent = { event ->
+            event.key == Key.Escape && event.type == KeyEventType.KeyDown && windowBackAction.invoke()
+        },
     ) {
         LaunchedEffect(Unit) { window.minimumSize = Dimension(760, 620) }
-        StintApp(
-            controller = controller,
-            onTestNotification = completionNotifications::testNotification,
-            selectedSubjectId = selectedSubjectId,
-            onSelectSubject = selectSubject,
-        )
+        CompositionLocalProvider(LocalWindowBackAction provides windowBackAction) {
+            StintApp(
+                controller = controller,
+                onTestNotification = completionNotifications::testNotification,
+                selectedSubjectId = selectedSubjectId,
+                onSelectSubject = selectSubject,
+            )
+        }
     }
 }
 

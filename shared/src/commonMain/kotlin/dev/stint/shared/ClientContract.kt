@@ -23,6 +23,16 @@ data class ClientState(
     val message: String? = null,
     val clockStyle: TimerClockStyle = TimerClockStyle.ORBIT,
     val planning: PlanningState = PlanningState(),
+    val journal: JournalState = JournalState(),
+)
+
+data class JournalState(
+    val date: String? = null,
+    val day: JournalDay? = null,
+    val loading: Boolean = false,
+    val saving: Boolean = false,
+    val error: String? = null,
+    val lastSavedChange: JournalChange? = null,
 )
 
 data class PlanningState(
@@ -49,6 +59,8 @@ interface ClientController {
     fun selectPlanDate(date: String?)
     fun saveHourPlan(date: String, hour: Int, plan: HourPlan?, expectedPlanRevision: Long)
     fun savePlanDefault(cycle: PlanCycle, expectedPlanRevision: Long)
+    fun selectJournalDate(date: String?, zoneId: String)
+    fun saveJournalChange(date: String, zoneId: String, change: JournalChange, expectedJournalRevision: Long)
     fun refresh()
     fun dismissMessage()
     fun setClockStyle(style: TimerClockStyle)

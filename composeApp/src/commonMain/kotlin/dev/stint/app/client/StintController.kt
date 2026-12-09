@@ -7,6 +7,10 @@ import dev.stint.shared.ConnectionSettings
 import dev.stint.shared.ConnectionStatus
 import dev.stint.shared.DayPlan
 import dev.stint.shared.HourPlan
+import dev.stint.shared.JournalChange
+import dev.stint.shared.JournalDay
+import dev.stint.shared.JournalMutationRequest
+import dev.stint.shared.JournalState
 import dev.stint.shared.LocalStore
 import dev.stint.shared.MutationContext
 import dev.stint.shared.PlanCycle
@@ -82,6 +86,7 @@ class StintController(
     private val snapshotMutex = Mutex()
     private var syncJob: Job? = null
     private var planJob: Job? = null
+    private var journalJob: Job? = null
     private var tickerJob: Job? = null
     // 연결 주소나 키가 바뀐 뒤 예전 연결의 늦은 응답이 새 계정 상태를 덮지 못하게 한다.
     @Volatile private var identityGeneration = 0L
@@ -92,6 +97,11 @@ class StintController(
     @Volatile private var lastSuccessAtMs = 0L
     @Volatile private var planRequestId: String? = null
     @Volatile private var planFollowUpRevision: Long? = null
+    @Volatile private var journalRequestId: String? = null
+    @Volatile private var journalRequestGlobalRevision: Long? = null
+    @Volatile private var journalFollowUpRevision: Long? = null
+    @Volatile private var journalZoneId: String? = null
+    @Volatile private var pendingJournalAck: JournalChange? = null
 
     private val initialSettings = localStore.loadSettings().ensureDevice(newId)
     private val initialValidation = if (initialSettings.isComplete()) {
@@ -153,6 +163,13 @@ class StintController(
                 planJob = null
                 planRequestId = null
                 planFollowUpRevision = null
+                journalJob = null
+                journalRequestId = null
+                journalRequestGlobalRevision = null
+                journalRequestGlobalRevision = null
+                journalFollowUpRevision = null
+                journalZoneId = null
+                pendingJournalAck = null
                 val cached = if (identityChanged) localStore.loadSnapshot() else _state.value.snapshot
                 _state.update {
                     it.copy(
@@ -162,6 +179,7 @@ class StintController(
                         connection = ConnectionStatus.CONNECTING,
                         message = null,
                         planning = it.planning.copy(day = null, loading = false, saving = false, error = null),
+                        journal = JournalState(),
                     )
                 }
                 restartSync()
@@ -305,12 +323,59 @@ class StintController(
         }
     }
 
+    override fun selectJournalDate(date: String?, zoneId: String) {
+        if (closed) return
+        if (date == null) {
+            journalJob?.cancel()
+            journalJob = null
+            journalRequestId = null
+            journalRequestGlobalRevision = null
+            journalZoneId = null
+            journalFollowUpRevision = null
+            pendingJournalAck = null
+            _state.update { it.copy(journal = JournalState()) }
+            return
+        }
+        if (!date.isCanonicalPlanDate() || zoneId.isBlank()) {
+            _state.update {
+                it.copy(journal = JournalState(date = date, error = "기록 날짜와 시간대를 다시 확인해 주세요."))
+            }
+            return
+        }
+        val current = _state.value.journal
+        val zoneChanged = journalZoneId != zoneId
+        if (current.date != date || zoneChanged) journalFollowUpRevision = null
+        if (current.date != date || zoneChanged) pendingJournalAck = null
+        journalZoneId = zoneId
+        if (!zoneChanged && current.date == date && current.loading) return
+        if (!zoneChanged && current.date == date && current.day != null && current.error == null) return
+        requestJournal(date, zoneId, identityGeneration)
+    }
+
+    override fun saveJournalChange(
+        date: String,
+        zoneId: String,
+        change: JournalChange,
+        expectedJournalRevision: Long,
+    ) {
+        if (!date.isCanonicalPlanDate() || zoneId.isBlank()) {
+            setJournalError("기록 날짜와 시간대를 다시 확인해 주세요.")
+            return
+        }
+        launchJournalMutation(date, zoneId, change, expectedJournalRevision)
+    }
+
     override fun refresh() {
         if (closed || !_state.value.settings.isComplete()) return
         val settings = _state.value.settings
         val generation = identityGeneration
         identityScope.launch { fetchSnapshot(settings, generation, showConnecting = true) }
         _state.value.planning.takeIf { !it.saving }?.date?.let { requestPlan(it, generation, force = true) }
+        val journal = _state.value.journal
+        val zoneId = journalZoneId
+        if (!journal.saving && zoneId != null) {
+            journal.date?.let { requestJournal(it, zoneId, generation, force = true) }
+        }
     }
 
     override fun dismissMessage() {
@@ -332,6 +397,7 @@ class StintController(
         closed = true
         syncJob?.cancel()
         planJob?.cancel()
+        journalJob?.cancel()
         identityJob.cancel()
         tickerJob?.cancel()
         ownedJob?.cancel()
@@ -506,6 +572,146 @@ class StintController(
                             it.copy(
                                 working = false,
                                 planning = if (selected) it.planning.copy(saving = false) else it.planning,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun launchJournalMutation(
+        date: String,
+        zoneId: String,
+        change: JournalChange,
+        expectedJournalRevision: Long,
+    ) {
+        if (closed) return
+        val invoked = _state.value
+        val journal = invoked.journal
+        if (invoked.connection != ConnectionStatus.CONNECTED) {
+            setJournalError("연결이 복구된 뒤 다시 시도해 주세요.")
+            return
+        }
+        if (journal.date != date || journalZoneId != zoneId) {
+            setJournalError("선택한 날짜가 바뀌어 저장하지 않았어요.")
+            return
+        }
+        if (journal.day?.revision != expectedJournalRevision || journal.saving) {
+            setJournalError("다른 기기에서 기록이 변경됐어요. 최신 기록을 다시 불러와 주세요.")
+            requestJournal(date, zoneId, identityGeneration, force = true)
+            return
+        }
+        val settings = invoked.settings
+        val generation = identityGeneration
+        identityScope.launch {
+            mutationMutex.withLock {
+                if (generation != identityGeneration) return@withLock
+                val current = _state.value
+                val snapshot = current.snapshot ?: return@withLock
+                val currentJournal = current.journal
+                if (currentJournal.date != date || journalZoneId != zoneId) return@withLock
+                if (currentJournal.day?.revision != expectedJournalRevision) {
+                    setJournalError("다른 기기에서 기록이 변경됐어요. 최신 기록을 다시 불러왔어요.")
+                    requestJournal(date, zoneId, generation, force = true)
+                    return@withLock
+                }
+                journalJob?.cancel()
+                journalJob = null
+                journalRequestId = null
+                val context = MutationContext(
+                    commandId = newId(),
+                    expectedRevision = snapshot.revision,
+                    deviceId = settings.deviceId,
+                    deviceName = settings.deviceName,
+                )
+                _state.update {
+                    it.copy(
+                        working = true,
+                        message = null,
+                        journal = it.journal.copy(
+                            saving = true,
+                            loading = false,
+                            error = null,
+                            lastSavedChange = null,
+                        ),
+                    )
+                }
+                pendingJournalAck = change
+                try {
+                    val request = JournalMutationRequest(context, expectedJournalRevision, change)
+                    applySnapshot(
+                        mutate(
+                            settings,
+                            journalPath(date, zoneId),
+                            request,
+                            HttpMethod.PUT,
+                        ),
+                        generation,
+                    )
+                    if (_state.value.journal.date == date && journalZoneId == zoneId) {
+                        fetchJournal(
+                            date,
+                            zoneId,
+                            settings,
+                            generation,
+                            newJournalRequest(date, zoneId),
+                            saving = true,
+                        )
+                    }
+                } catch (conflict: RevisionConflict) {
+                    conflict.snapshot?.let { applySnapshot(it, generation) }
+                    if (generation == identityGeneration &&
+                        _state.value.journal.date == date && journalZoneId == zoneId
+                    ) {
+                        _state.update {
+                            it.copy(
+                                message = "다른 기기에서 기록이 변경됐어요. 최신 기록을 불러왔습니다.",
+                                journal = it.journal.copy(saving = false, lastSavedChange = null),
+                            )
+                        }
+                        requestJournal(date, zoneId, generation, force = true)
+                    }
+                } catch (failure: ClientRejected) {
+                    pendingJournalAck = null
+                    if (generation == identityGeneration &&
+                        _state.value.journal.date == date && journalZoneId == zoneId
+                    ) {
+                        _state.update {
+                            it.copy(
+                                journal = it.journal.copy(
+                                    saving = false,
+                                    error = failure.message,
+                                    lastSavedChange = null,
+                                ),
+                            )
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                    pendingJournalAck = null
+                    if (generation == identityGeneration &&
+                        _state.value.journal.date == date && journalZoneId == zoneId
+                    ) {
+                        _state.update {
+                            it.copy(
+                                journal = it.journal.copy(
+                                    saving = false,
+                                    error = "기록을 저장하지 못했어요. 연결을 확인해 주세요.",
+                                    lastSavedChange = null,
+                                ),
+                            )
+                        }
+                    }
+                    markOffline(generation)
+                } finally {
+                    if (generation == identityGeneration) {
+                        _state.update {
+                            val selected = it.journal.date == date && journalZoneId == zoneId
+                            it.copy(
+                                working = false,
+                                journal = if (selected) it.journal.copy(saving = false) else it.journal,
                             )
                         }
                     }
@@ -717,6 +923,138 @@ class StintController(
         _state.update { it.copy(planning = it.planning.copy(loading = false, saving = false, error = message)) }
     }
 
+    private fun requestJournal(
+        date: String,
+        zoneId: String,
+        generation: Long,
+        force: Boolean = false,
+    ) {
+        if (generation != identityGeneration || closed || !_state.value.settings.isComplete()) return
+        val current = _state.value.journal
+        if (current.date == date && current.saving) return
+        if (!force && current.date == date && current.loading && journalZoneId == zoneId) return
+        journalJob?.cancel()
+        journalZoneId = zoneId
+        val requestId = newJournalRequest(date, zoneId)
+        _state.update {
+            val day = it.journal.day?.takeIf { loaded -> loaded.date == date }
+            val sameDate = it.journal.date == date
+            it.copy(journal = it.journal.copy(
+                date = date,
+                day = day,
+                loading = true,
+                saving = false,
+                error = null,
+                lastSavedChange = if (sameDate) it.journal.lastSavedChange else null,
+            ))
+        }
+        val settings = _state.value.settings
+        journalJob = identityScope.launch { fetchJournal(date, zoneId, settings, generation, requestId) }
+    }
+
+    private fun newJournalRequest(date: String, zoneId: String): String =
+        "$date:$zoneId:${newId()}".also {
+            journalRequestId = it
+            journalRequestGlobalRevision = _state.value.snapshot?.revision
+        }
+
+    private suspend fun fetchJournal(
+        date: String,
+        zoneId: String,
+        settings: ConnectionSettings,
+        generation: Long,
+        requestId: String,
+        saving: Boolean = false,
+    ): Boolean {
+        if (!journalRequestMatches(date, zoneId, generation, requestId)) return false
+        val requestGlobalRevision = journalRequestGlobalRevision
+        return try {
+            val response = client.get(url(settings, journalPath(date, zoneId))) { authenticatedHeaders(settings) }
+            if (!response.status.isSuccess()) throw RemoteFailure("기록을 불러오지 못했어요.")
+            val day = response.body<JournalDay>()
+            if (!journalRequestMatches(date, zoneId, generation, requestId) || day.date != date) return false
+            val currentDay = _state.value.journal.day?.takeIf { it.date == date }
+            val accepted = if (currentDay != null && currentDay.revision > day.revision) currentDay else day
+            val currentSnapshot = _state.value.snapshot
+            val marker = currentSnapshot?.journalRevision
+            val caughtUp = marker == null || marker <= accepted.revision
+            val pendingAck = pendingJournalAck
+            val acknowledgement = pendingAck?.takeIf { caughtUp && accepted.reflects(it) }
+            _state.update {
+                if (it.journal.date != date || journalZoneId != zoneId) it else it.copy(
+                    journal = it.journal.copy(
+                        day = accepted,
+                        loading = false,
+                        saving = false,
+                        error = null,
+                        lastSavedChange = acknowledgement ?: it.journal.lastSavedChange,
+                    ),
+                )
+            }
+            if (caughtUp && pendingAck != null) pendingJournalAck = null
+            val domainAdvanced = requestGlobalRevision != null &&
+                currentSnapshot != null && currentSnapshot.revision > requestGlobalRevision
+            var needsFollowUp = false
+            when {
+                caughtUp && !domainAdvanced -> journalFollowUpRevision = null
+                marker != journalFollowUpRevision && journalRequestMatches(date, zoneId, generation, requestId) -> {
+                    journalFollowUpRevision = marker
+                    journalJob = null
+                    needsFollowUp = true
+                    requestJournal(date, zoneId, generation, force = true)
+                }
+                domainAdvanced && journalRequestMatches(date, zoneId, generation, requestId) -> {
+                    journalJob = null
+                    needsFollowUp = true
+                    requestJournal(date, zoneId, generation, force = true)
+                }
+            }
+            !needsFollowUp
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            if (journalRequestMatches(date, zoneId, generation, requestId)) {
+                _state.update {
+                    if (it.journal.date != date || journalZoneId != zoneId) it else it.copy(
+                        journal = it.journal.copy(
+                            loading = false,
+                            saving = false,
+                            error = if (saving) {
+                                "기록은 저장됐지만 최신 내용을 불러오지 못했어요."
+                            } else {
+                                "기록을 불러오지 못했어요. 다시 시도해 주세요."
+                            },
+                        ),
+                    )
+                }
+            }
+            false
+        }
+    }
+
+    private fun journalRequestMatches(
+        date: String,
+        zoneId: String,
+        generation: Long,
+        requestId: String,
+    ): Boolean = generation == identityGeneration &&
+        journalRequestId == requestId &&
+        _state.value.journal.date == date &&
+        journalZoneId == zoneId
+
+    private fun setJournalError(message: String) {
+        _state.update {
+            it.copy(
+                journal = it.journal.copy(
+                    loading = false,
+                    saving = false,
+                    error = message,
+                    lastSavedChange = null,
+                ),
+            )
+        }
+    }
+
     /** 어느 수신 통로든 revision과 서버 시각이 현재 상태보다 역행하는 Snapshot은 거부한다. */
     private suspend fun applySnapshot(snapshot: Snapshot, generation: Long): Boolean = snapshotMutex.withLock {
         if (generation != identityGeneration) return@withLock false
@@ -726,6 +1064,7 @@ class StintController(
                 (snapshot.revision == currentSnapshot.revision &&
                     snapshot.serverNowEpochMs < currentSnapshot.serverNowEpochMs))
         ) return@withLock false
+        val domainChanged = currentSnapshot == null || snapshot.revision > currentSnapshot.revision
         val receivedAt = clock()
         // 기기 시계가 조금 달라도 같은 남은 시간을 보이도록 서버-로컬 시각 차이를 기억한다.
         serverOffsetMs = snapshot.serverNowEpochMs - receivedAt
@@ -744,6 +1083,17 @@ class StintController(
             (planning.day == null || planChanged || (!wasConnected && planning.error != null))
         ) {
             requestPlan(date, generation, force = true)
+        }
+        val journal = _state.value.journal
+        val journalDate = journal.date
+        val zoneId = journalZoneId
+        val journalChanged = snapshot.journalRevision?.let { marker ->
+            journal.day?.revision?.let { marker > it } ?: true
+        } == true
+        if (journalDate != null && zoneId != null && !journal.loading && !journal.saving &&
+            (journal.day == null || journalChanged || domainChanged || (!wasConnected && journal.error != null))
+        ) {
+            requestJournal(journalDate, zoneId, generation, force = true)
         }
         true
     }
@@ -765,6 +1115,9 @@ class StintController(
     }
 
     private fun url(settings: ConnectionSettings, path: String): String = settings.baseUrl + path
+
+    private fun journalPath(date: String, zoneId: String): String =
+        "/v1/journal/$date?zone=${zoneId.encodeURLParameter()}"
 
     private enum class HttpMethod { POST, PUT }
     private data class TimerMutationGuard(
@@ -812,6 +1165,15 @@ private fun String.isLoopbackIpv4(): Boolean {
 
 private fun String.isCanonicalPlanDate(): Boolean =
     length == 10 && runCatching { LocalDate.parse(this).toString() == this }.getOrDefault(false)
+
+private fun JournalDay.reflects(change: JournalChange): Boolean = when (change) {
+    is JournalChange.SaveObservation -> observations.any {
+        it.id == change.id && it.minuteOfDay == change.minuteOfDay && it.text == change.text.trim()
+    }
+    is JournalChange.DeleteObservation -> observations.none { it.id == change.id }
+    is JournalChange.ReorderSlot -> orders.firstOrNull { it.minuteOfDay == change.minuteOfDay }
+        ?.itemIds == change.itemIds
+}
 
 private fun websocketUrl(baseUrl: String, path: String): String = when {
     baseUrl.startsWith("https://") -> "wss://${baseUrl.removePrefix("https://")}$path"

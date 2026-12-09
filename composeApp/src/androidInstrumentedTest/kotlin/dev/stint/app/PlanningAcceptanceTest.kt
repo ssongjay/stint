@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.KeyEvent
 import android.view.PixelCopy
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.lifecycle.Lifecycle
@@ -16,9 +17,12 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.stint.app.client.StintController
+import dev.stint.app.ui.journalSlotLabel
 import dev.stint.shared.ConnectionSettings
 import dev.stint.shared.ConnectionStatus
 import dev.stint.shared.HourPlan
+import dev.stint.shared.JournalChange
+import dev.stint.shared.JournalDay
 import dev.stint.shared.LocalStore
 import dev.stint.shared.PlanCycle
 import dev.stint.shared.Snapshot
@@ -32,6 +36,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
+import kotlinx.datetime.TimeZone
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -42,7 +47,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/** Production-Activity acceptance against the disposable loopback planning server only. */
+/** Production-Activity acceptance against the disposable loopback server only. */
 @RunWith(AndroidJUnit4::class)
 class PlanningAcceptanceTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -52,7 +57,7 @@ class PlanningAcceptanceTest {
     @Before
     fun requireExplicitIsolatedLoopbackOptIn() {
         assumeTrue(
-            "Planning acceptance is opt-in because it writes disposable planning data",
+            "Acceptance is opt-in because it writes disposable test data",
             argument(OPT_IN_ARGUMENT) == "true",
         )
         instrumentation.uiAutomation.executeShellCommand("cmd power wakeup").close()
@@ -105,6 +110,138 @@ class PlanningAcceptanceTest {
     }
 
     @Test
+    fun systemBackReturnsOneLevelAndCloseProtectsAnEditedPlan() {
+        val launched = launchConnectedProductionActivity()
+        val controller = viewModel(launched).controller
+
+        clickExact("계획")
+        val day = awaitLoadedDay(controller)
+        val hour = firstBlankHour(day.hours.map(HourPlan::hour).toSet())
+        openBlankHour(hour)
+        clickExact("공부 15분 · 휴식 5분")
+        clickExact("공부 15분")
+        assertOwnText("구간 편집 닫기")
+
+        launched.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+        assertOwnText("계획 편집 닫기")
+        setTitle("저장하지 않은 계획")
+        clickExact("계획 편집 닫기")
+        assertOwnText("저장하지 않은 변경이 있어요.")
+        clickExact("계속 편집")
+        assertOwnText("저장하지 않은 계획")
+        clickExact("계획 편집 닫기")
+        clickExact("변경 버리기")
+        assertHourButton(hour, "빈 시간")
+    }
+
+    @Test
+    fun journalRecordsWithoutASessionAndSupportsOrderAndClose() {
+        val launched = launchConnectedProductionActivity()
+        val controller = viewModel(launched).controller
+        val zone = TimeZone.currentSystemDefault().id
+        val suffix = UUID.randomUUID().toString().take(6)
+        val note = "책을 읽었고 마음이 차분해졌다. $suffix"
+        val secondNote = "산책하고 긴장이 풀렸다. $suffix"
+        val draft = "저장 전에 닫기를 확인하는 기록"
+        clickExact("기록")
+        val initialDay = awaitJournal(controller) { true }
+        val peer = externalController(controller.state.value.settings)
+
+        try {
+            runBlocking {
+                withTimeout(20_000L) { peer.state.first { it.connection == ConnectionStatus.CONNECTED } }
+            }
+            peer.selectJournalDate(initialDay.date, zone)
+            awaitJournal(peer) { true }
+
+            clickExact("+ 기록")
+            setEditableValue(description = null, hint = "있었던 일과 그때의 감정", value = note)
+            clickExact("저장")
+            val firstDay = awaitJournal(controller) { day -> day.observations.any { it.text == note } }
+            val first = firstDay.observations.single { it.text == note }
+            assertOwnText(note)
+
+            clickExact("${journalSlotLabel(first.minuteOfDay)} 구간에 기록 추가")
+            setEditableValue(description = null, hint = "있었던 일과 그때의 감정", value = secondNote)
+            clickExact("저장")
+            val secondDay = awaitJournal(controller) { day -> day.observations.any { it.text == secondNote } }
+            val second = secondDay.observations.single { it.text == secondNote }
+            assertEquals(first.minuteOfDay, second.minuteOfDay)
+            clickExact("기록을 아래로 이동")
+            awaitJournal(controller) { day ->
+                day.orders.any { it.itemIds == listOf("observation:${second.id}", "observation:${first.id}") }
+            }
+            awaitJournal(peer) { day ->
+                day.orders.any { it.itemIds == listOf("observation:${second.id}", "observation:${first.id}") }
+            }
+            waitUntil("the manual order to be visible in Stint") {
+                val items = ownAccessibilityTree()
+                val upper = items.firstOrNull { it.isVisibleToUser && it.text?.toString() == secondNote }
+                val lower = items.firstOrNull { it.isVisibleToUser && it.text?.toString() == note }
+                if (upper == null || lower == null) false else {
+                    val upperBounds = android.graphics.Rect().also(upper::getBoundsInScreen)
+                    val lowerBounds = android.graphics.Rect().also(lower::getBoundsInScreen)
+                    upperBounds.top < lowerBounds.top
+                }
+            }
+            writePrivateWindowScreenshot(launched, "journal-day")
+
+            clickExact("수정")
+            assertOwnText(secondNote)
+            clickExact("기록 시간 ${journalSlotLabel(second.minuteOfDay)} 변경")
+            assertOwnText("시간 선택 닫기")
+            writePrivateScreenScreenshot("journal-time-picker")
+            clickExact("+ 10분")
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+            assertOwnText("기록 편집 닫기")
+            clickExact("저장")
+            val nextSlot = (second.minuteOfDay + 10) % (24 * 60)
+            awaitJournal(controller) { day -> day.observations.any { it.id == second.id && it.minuteOfDay == nextSlot } }
+
+            clickExact("+ 기록")
+            setEditableValue(description = null, hint = "있었던 일과 그때의 감정", value = draft)
+            launched.recreate()
+            assertOwnText(draft)
+            clickExact("기록 편집 닫기")
+            assertOwnText("저장하지 않은 내용이 있어요.")
+            clickExact("계속 작성")
+            assertOwnText(draft)
+            clickExact("기록 편집 닫기")
+            clickExact("버리고 닫기")
+            assertOwnText(note)
+            assertFalse(controller.state.value.journal.day?.observations.orEmpty().any { it.text == draft })
+        } finally {
+            peer.close()
+            for (text in listOf(note, secondNote)) {
+                controller.state.value.journal.day?.let { day ->
+                    day.observations.singleOrNull { it.text == text }?.let {
+                        controller.saveJournalChange(initialDay.date, zone, JournalChange.DeleteObservation(it.id), day.revision)
+                        awaitJournal(controller) { current -> current.observations.none { item -> item.id == it.id } }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun writePrivateScreenScreenshot(name: String) {
+        val bitmap = checkNotNull(instrumentation.uiAutomation.takeScreenshot())
+        val folder = File(context.filesDir, "screenshots").apply { mkdirs() }
+        FileOutputStream(File(folder, "$name.png")).use { output ->
+            check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
+        }
+        bitmap.recycle()
+    }
+
+    private fun awaitJournal(controller: StintController, predicate: (JournalDay) -> Boolean): JournalDay = runBlocking {
+        withTimeout(20_000L) {
+            controller.state.first { state ->
+                val journal = state.journal
+                !journal.loading && !journal.saving && journal.error == null && journal.day?.let(predicate) == true
+            }.journal.day ?: error("The selected journal is missing")
+        }
+    }
+
+    @Test
     fun externalRevisionKeepsItsTitleAcrossTabNavigationAndActivityRecreation() {
         val launched = launchConnectedProductionActivity()
         val controller = viewModel(launched).controller
@@ -130,7 +267,7 @@ class PlanningAcceptanceTest {
                         plan.cycle == PlanCycle.TWENTY_FIVE_FIVE
                 }
             }
-            clickExact("‹ 일정 목록")
+            clickExact("계획 편집 닫기")
             assertHourButton(selectedHour, UI_TITLE)
 
             val externalController = externalController(controller.state.value.settings)
@@ -513,6 +650,7 @@ class PlanningAcceptanceTest {
     }
 
     private fun ownAccessibilityTree(): List<AccessibilityNodeInfo> {
+        if (Build.VERSION.SDK_INT >= 33) instrumentation.uiAutomation.clearCache()
         val root = instrumentation.uiAutomation.rootInActiveWindow
         if (root?.packageName?.toString() != context.packageName) return emptyList()
         val pending = ArrayDeque<AccessibilityNodeInfo>()

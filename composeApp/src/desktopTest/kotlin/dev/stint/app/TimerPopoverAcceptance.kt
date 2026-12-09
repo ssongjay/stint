@@ -70,6 +70,8 @@ private class FakePopoverController(active: Boolean) : ClientController {
     override fun selectPlanDate(date: String?) = Unit
     override fun saveHourPlan(date: String, hour: Int, plan: HourPlan?, expectedPlanRevision: Long) = Unit
     override fun savePlanDefault(cycle: PlanCycle, expectedPlanRevision: Long) = Unit
+    override fun selectJournalDate(date: String?, zoneId: String) = Unit
+    override fun saveJournalChange(date: String, zoneId: String, change: dev.stint.shared.JournalChange, expectedJournalRevision: Long) = Unit
     override fun refresh() = Unit
     override fun dismissMessage() = Unit
     override fun setClockStyle(style: TimerClockStyle) = Unit

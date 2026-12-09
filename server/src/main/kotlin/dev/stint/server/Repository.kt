@@ -4,7 +4,13 @@ import dev.stint.shared.DeviceInfo
 import dev.stint.shared.DayPlan
 import dev.stint.shared.FocusSession
 import dev.stint.shared.HourPlan
+import dev.stint.shared.JOURNAL_TEXT_LIMIT
+import dev.stint.shared.JournalChange
+import dev.stint.shared.JournalDay
+import dev.stint.shared.JournalMutationRequest
+import dev.stint.shared.JournalOrder
 import dev.stint.shared.MutationContext
+import dev.stint.shared.Observation
 import dev.stint.shared.PlanCycle
 import dev.stint.shared.SaveHourPlanRequest
 import dev.stint.shared.SaveMemoRequest
@@ -21,6 +27,8 @@ import dev.stint.shared.TimerStatus
 import java.sql.Connection
 import java.sql.ResultSet
 import java.time.LocalDate
+import java.time.DateTimeException
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeParseException
 import java.util.UUID
@@ -61,6 +69,22 @@ class StintRepository(
             connection.autoCommit = false
             try {
                 val result = readDayPlan(connection, date)
+                connection.commit()
+                result
+            } catch (error: Exception) {
+                connection.rollbackAndRethrow(error)
+            }
+        }
+    }
+
+    fun journalDay(date: String, zone: String): JournalDay {
+        val bounds = journalDayBounds(date, zone)
+        return database.connection().use { connection ->
+            connection.transactionIsolation = Connection.TRANSACTION_REPEATABLE_READ
+            connection.isReadOnly = true
+            connection.autoCommit = false
+            try {
+                val result = readJournalDay(connection, date, bounds)
                 connection.commit()
                 result
             } catch (error: Exception) {
@@ -240,6 +264,17 @@ class StintRepository(
             }
         }
 
+    fun mutateJournal(date: String, zone: String, request: JournalMutationRequest): MutationResult {
+        val bounds = journalDayBounds(date, zone)
+        return mutate(request.context, expectedJournalRevision = request.expectedJournalRevision) { connection, now, _ ->
+            when (val change = request.change) {
+                is JournalChange.SaveObservation -> saveObservation(connection, date, change, now)
+                is JournalChange.DeleteObservation -> deleteObservation(connection, date, change.id)
+                is JournalChange.ReorderSlot -> reorderJournalSlot(connection, date, bounds, change, now)
+            }
+        }
+    }
+
     fun settleExpired(): MutationResult? = database.connection().use { connection ->
         connection.autoCommit = false
         try {
@@ -266,11 +301,15 @@ class StintRepository(
     private fun mutate(
         context: MutationContext,
         expectedPlanRevision: Long? = null,
+        expectedJournalRevision: Long? = null,
         change: (Connection, Long, Long) -> Unit,
     ): MutationResult {
         validateContext(context)
         if (expectedPlanRevision != null && expectedPlanRevision < 0) {
             throw ValidationException("Invalid plan revision")
+        }
+        if (expectedJournalRevision != null && expectedJournalRevision < 0) {
+            throw ValidationException("Invalid journal revision")
         }
         return database.connection().use { connection ->
             connection.autoCommit = false
@@ -288,10 +327,11 @@ class StintRepository(
                 val effectiveRevision = currentRevision + if (settlement == null) 0 else 1
                 if (settlement != null) setRevision(connection, effectiveRevision)
                 val planRevision = expectedPlanRevision?.let { lockPlanRevision(connection) }
-                val revisionMatches = if (expectedPlanRevision == null) {
-                    context.expectedRevision == effectiveRevision
-                } else {
-                    expectedPlanRevision == planRevision
+                val journalRevision = expectedJournalRevision?.let { lockJournalRevision(connection) }
+                val revisionMatches = when {
+                    expectedPlanRevision != null -> expectedPlanRevision == planRevision
+                    expectedJournalRevision != null -> expectedJournalRevision == journalRevision
+                    else -> context.expectedRevision == effectiveRevision
                 }
                 if (!revisionMatches) {
                     val latest = snapshot(connection, clock.nowEpochMs())
@@ -309,6 +349,7 @@ class StintRepository(
                     statement.executeUpdate()
                 }
                 if (planRevision != null) setPlanRevision(connection, planRevision + 1)
+                if (journalRevision != null) setJournalRevision(connection, journalRevision + 1)
                 setRevision(connection, nextRevision)
                 val result = snapshot(connection, now)
                 connection.commit()
@@ -343,7 +384,211 @@ class StintRepository(
         devices = readDevices(connection, now),
         recentMemos = readRecentMemos(connection),
         planRevision = readPlanRevision(connection),
+        journalRevision = readJournalRevision(connection),
     )
+
+    private fun readJournalDay(connection: Connection, date: String, bounds: JournalDayBounds): JournalDay {
+        val observations = readJournalObservations(connection, date)
+        val sessions = readJournalSessions(connection, bounds)
+        val validIdsBySlot = mutableMapOf<Int, MutableSet<String>>()
+        observations.forEach { observation ->
+            validIdsBySlot.getOrPut(observation.minuteOfDay, ::mutableSetOf).add("observation:${observation.id}")
+        }
+        sessions.forEach { session ->
+            val minute = session.startedAtEpochMs.toJournalMinute(bounds.zone)
+            validIdsBySlot.getOrPut(minute, ::mutableSetOf).add("session:${session.id}")
+        }
+        val orders = readJournalOrders(connection, date).mapNotNull { order ->
+            val active = validIdsBySlot[order.minuteOfDay].orEmpty()
+            order.copy(itemIds = order.itemIds.filter(active::contains)).takeIf { it.itemIds.isNotEmpty() }
+        }
+        return JournalDay(date, readJournalRevision(connection), observations, orders, sessions)
+    }
+
+    private fun readJournalObservations(connection: Connection, date: String): List<Observation> =
+        connection.prepareStatement(
+            """
+            SELECT id, minute_of_day, created_at_ms, observation_text
+            FROM journal_observations
+            WHERE journal_date = ?
+            ORDER BY minute_of_day, created_at_ms, id
+            """.trimIndent(),
+        ).use { statement ->
+            statement.setString(1, date)
+            statement.executeQuery().use { result ->
+                buildList {
+                    while (result.next()) add(
+                        Observation(
+                            id = result.getString("id"),
+                            minuteOfDay = result.getInt("minute_of_day"),
+                            createdAtEpochMs = result.getLong("created_at_ms"),
+                            text = result.getString("observation_text"),
+                        ),
+                    )
+                }
+            }
+        }
+
+    private fun readJournalSessions(connection: Connection, bounds: JournalDayBounds): List<FocusSession> =
+        connection.prepareStatement(
+            """
+            SELECT id, subject_id, started_at_ms, ended_at_ms, duration_seconds, mode, memo, device_name
+            FROM focus_sessions
+            WHERE started_at_ms >= ? AND started_at_ms < ?
+            ORDER BY started_at_ms, id
+            """.trimIndent(),
+        ).use { statement ->
+            statement.setLong(1, bounds.startEpochMs)
+            statement.setLong(2, bounds.endEpochMs)
+            statement.executeQuery().use { result -> buildList { while (result.next()) add(result.focusSession()) } }
+        }
+
+    private fun readJournalOrders(connection: Connection, date: String): List<JournalOrder> =
+        connection.prepareStatement(
+            "SELECT minute_of_day, item_ids FROM journal_orders WHERE journal_date = ? ORDER BY minute_of_day",
+        ).use { statement ->
+            statement.setString(1, date)
+            statement.executeQuery().use { result ->
+                buildList {
+                    while (result.next()) {
+                        add(JournalOrder(result.getInt("minute_of_day"), decodeJournalItemIds(result.getString("item_ids"))))
+                    }
+                }
+            }
+        }
+
+    private fun saveObservation(connection: Connection, date: String, change: JournalChange.SaveObservation, now: Long) {
+        validateObservationId(change.id)
+        validateJournalMinute(change.minuteOfDay)
+        val text = change.text.trim()
+        if (text.isEmpty() || text.length > JOURNAL_TEXT_LIMIT) {
+            throw ValidationException("Observation text must be between 1 and $JOURNAL_TEXT_LIMIT characters")
+        }
+        val existing = connection.prepareStatement(
+            "SELECT journal_date, minute_of_day FROM journal_observations WHERE id = ? FOR UPDATE",
+        ).use { statement ->
+            statement.setString(1, change.id)
+            statement.executeQuery().use { result ->
+                if (result.next()) result.getString("journal_date") to result.getInt("minute_of_day") else null
+            }
+        }
+        if (existing != null && existing.first != date) throw ValidationException("Observation belongs to another date")
+        if (existing != null && existing.second != change.minuteOfDay) {
+            pruneJournalOrderItem(connection, date, existing.second, "observation:${change.id}")
+        }
+        connection.prepareStatement(
+            """
+            INSERT INTO journal_observations(
+              id, journal_date, minute_of_day, observation_text, created_at_ms, updated_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON DUPLICATE KEY UPDATE
+              minute_of_day=VALUES(minute_of_day), observation_text=VALUES(observation_text),
+              updated_at_ms=VALUES(updated_at_ms)
+            """.trimIndent(),
+        ).use { statement ->
+            statement.setString(1, change.id)
+            statement.setString(2, date)
+            statement.setInt(3, change.minuteOfDay)
+            statement.setString(4, text)
+            statement.setLong(5, now)
+            statement.setLong(6, now)
+            statement.executeUpdate()
+        }
+    }
+
+    private fun deleteObservation(connection: Connection, date: String, id: String) {
+        validateObservationId(id)
+        val minute = connection.prepareStatement(
+            "SELECT minute_of_day FROM journal_observations WHERE id = ? AND journal_date = ? FOR UPDATE",
+        ).use { statement ->
+            statement.setString(1, id)
+            statement.setString(2, date)
+            statement.executeQuery().use { result -> if (result.next()) result.getInt(1) else null }
+        } ?: throw NotFoundException("Observation was not found")
+        val deleted = connection.prepareStatement(
+            "DELETE FROM journal_observations WHERE id = ? AND journal_date = ?",
+        ).use { statement ->
+            statement.setString(1, id)
+            statement.setString(2, date)
+            statement.executeUpdate()
+        }
+        check(deleted == 1) { "Locked observation disappeared before deletion" }
+        pruneJournalOrderItem(connection, date, minute, "observation:$id")
+    }
+
+    private fun reorderJournalSlot(
+        connection: Connection,
+        date: String,
+        bounds: JournalDayBounds,
+        change: JournalChange.ReorderSlot,
+        now: Long,
+    ) {
+        validateJournalMinute(change.minuteOfDay)
+        if (change.itemIds.size > MAX_JOURNAL_ITEMS_PER_SLOT || change.itemIds.distinct().size != change.itemIds.size) {
+            throw ValidationException("Journal order must contain distinct items")
+        }
+        val active = readJournalObservations(connection, date)
+            .asSequence()
+            .filter { it.minuteOfDay == change.minuteOfDay }
+            .mapTo(mutableSetOf()) { "observation:${it.id}" }
+        readJournalSessions(connection, bounds)
+            .asSequence()
+            .filter { it.startedAtEpochMs.toJournalMinute(bounds.zone) == change.minuteOfDay }
+            .mapTo(active) { "session:${it.id}" }
+        if (change.itemIds.any { it !in active }) throw ValidationException("Journal order contains an item outside this slot")
+        if (change.itemIds.isEmpty()) {
+            connection.prepareStatement("DELETE FROM journal_orders WHERE journal_date = ? AND minute_of_day = ?").use { statement ->
+                statement.setString(1, date)
+                statement.setInt(2, change.minuteOfDay)
+                statement.executeUpdate()
+            }
+            return
+        }
+        connection.prepareStatement(
+            """
+            INSERT INTO journal_orders(journal_date, minute_of_day, item_ids, updated_at_ms)
+            VALUES (?, ?, ?, ?)
+            ON DUPLICATE KEY UPDATE item_ids=VALUES(item_ids), updated_at_ms=VALUES(updated_at_ms)
+            """.trimIndent(),
+        ).use { statement ->
+            statement.setString(1, date)
+            statement.setInt(2, change.minuteOfDay)
+            statement.setString(3, encodeJournalItemIds(change.itemIds))
+            statement.setLong(4, now)
+            statement.executeUpdate()
+        }
+    }
+
+    private fun pruneJournalOrderItem(connection: Connection, date: String, minute: Int, itemId: String) {
+        connection.prepareStatement(
+            "SELECT item_ids FROM journal_orders WHERE journal_date = ? AND minute_of_day = ? FOR UPDATE",
+        ).use { statement ->
+            statement.setString(1, date)
+            statement.setInt(2, minute)
+            statement.executeQuery().use { result ->
+                if (!result.next()) return
+                val remaining = decodeJournalItemIds(result.getString("item_ids")).filterNot { it == itemId }
+                if (remaining.isEmpty()) {
+                    connection.prepareStatement(
+                        "DELETE FROM journal_orders WHERE journal_date = ? AND minute_of_day = ?",
+                    ).use { delete ->
+                        delete.setString(1, date)
+                        delete.setInt(2, minute)
+                        delete.executeUpdate()
+                    }
+                } else {
+                    connection.prepareStatement(
+                        "UPDATE journal_orders SET item_ids = ? WHERE journal_date = ? AND minute_of_day = ?",
+                    ).use { update ->
+                        update.setString(1, encodeJournalItemIds(remaining))
+                        update.setString(2, date)
+                        update.setInt(3, minute)
+                        update.executeUpdate()
+                    }
+                }
+            }
+        }
+    }
 
     private fun readDayPlan(connection: Connection, date: String): DayPlan {
         var revision = 0L
@@ -384,6 +629,13 @@ class StintRepository(
     private fun readPlanRevision(connection: Connection): Long = connection.createStatement().use { statement ->
         statement.executeQuery("SELECT revision FROM plan_state WHERE id = 1").use { result ->
             check(result.next()) { "plan_state is missing" }
+            result.getLong(1)
+        }
+    }
+
+    private fun readJournalRevision(connection: Connection): Long = connection.createStatement().use { statement ->
+        statement.executeQuery("SELECT revision FROM journal_state WHERE id = 1").use { result ->
+            check(result.next()) { "journal_state is missing" }
             result.getLong(1)
         }
     }
@@ -526,21 +778,21 @@ class StintRepository(
             """.trimIndent(),
         ).use { result ->
             buildList {
-                while (result.next()) add(
-                    FocusSession(
-                        id = result.getString("id"),
-                        subjectId = result.getString("subject_id"),
-                        startedAtEpochMs = result.getLong("started_at_ms"),
-                        endedAtEpochMs = result.getLong("ended_at_ms"),
-                        durationSeconds = result.getInt("duration_seconds"),
-                        mode = TimerMode.valueOf(result.getString("mode")),
-                        memo = result.getString("memo"),
-                        deviceName = result.getString("device_name"),
-                    ),
-                )
+                while (result.next()) add(result.focusSession())
             }
         }
     }
+
+    private fun ResultSet.focusSession(): FocusSession = FocusSession(
+        id = getString("id"),
+        subjectId = getString("subject_id"),
+        startedAtEpochMs = getLong("started_at_ms"),
+        endedAtEpochMs = getLong("ended_at_ms"),
+        durationSeconds = getInt("duration_seconds"),
+        mode = TimerMode.valueOf(getString("mode")),
+        memo = getString("memo"),
+        deviceName = getString("device_name"),
+    )
 
     private fun insertSession(connection: Connection, session: FocusSession, now: Long) {
         connection.prepareStatement(
@@ -590,6 +842,13 @@ class StintRepository(
         }
     }
 
+    private fun lockJournalRevision(connection: Connection): Long = connection.createStatement().use { statement ->
+        statement.executeQuery("SELECT revision FROM journal_state WHERE id=1 FOR UPDATE").use { result ->
+            check(result.next()) { "journal_state is missing" }
+            result.getLong(1)
+        }
+    }
+
     private fun setRevision(connection: Connection, revision: Long) {
         connection.prepareStatement("UPDATE app_state SET revision=? WHERE id=1").use { statement ->
             statement.setLong(1, revision)
@@ -601,6 +860,13 @@ class StintRepository(
         connection.prepareStatement("UPDATE plan_state SET revision=? WHERE id=1").use { statement ->
             statement.setLong(1, revision)
             check(statement.executeUpdate() == 1) { "plan_state is missing" }
+        }
+    }
+
+    private fun setJournalRevision(connection: Connection, revision: Long) {
+        connection.prepareStatement("UPDATE journal_state SET revision=? WHERE id=1").use { statement ->
+            statement.setLong(1, revision)
+            check(statement.executeUpdate() == 1) { "journal_state is missing" }
         }
     }
 
@@ -658,6 +924,40 @@ class StintRepository(
         }
     }
 
+    private fun journalDayBounds(date: String, zone: String): JournalDayBounds {
+        validatePlanDate(date)
+        try {
+            val zoneId = ZoneId.of(zone)
+            val start = LocalDate.parse(date, DateTimeFormatter.ISO_LOCAL_DATE).atStartOfDay(zoneId)
+            return JournalDayBounds(
+                zone = zoneId,
+                startEpochMs = start.toInstant().toEpochMilli(),
+                endEpochMs = start.plusDays(1).toInstant().toEpochMilli(),
+            )
+        } catch (_: DateTimeException) {
+            throw ValidationException("Invalid time zone")
+        }
+    }
+
+    private fun validateObservationId(id: String) {
+        if (!id.matches(Regex("[A-Za-z0-9_-]{1,64}"))) throw ValidationException("Invalid observation id")
+    }
+
+    private fun validateJournalMinute(minuteOfDay: Int) {
+        if (minuteOfDay !in 0..1430 || minuteOfDay % 10 != 0) {
+            throw ValidationException("Journal minute must be a ten-minute slot")
+        }
+    }
+
+    private fun Long.toJournalMinute(zone: ZoneId): Int {
+        val time = java.time.Instant.ofEpochMilli(this).atZone(zone).toLocalTime()
+        return time.hour * 60 + time.minute / 10 * 10
+    }
+
+    private fun encodeJournalItemIds(ids: List<String>): String = ids.joinToString("\n")
+
+    private fun decodeJournalItemIds(value: String): List<String> = value.lineSequence().filter(String::isNotBlank).toList()
+
     private fun validateHourPlan(plan: HourPlan): HourPlan {
         if (plan.hour !in 0..23) throw ValidationException("Hour must be between 0 and 23")
         val title = plan.title.trim()
@@ -695,6 +995,9 @@ class StintRepository(
 
     private companion object {
         val PLAN_DATE = Regex("\\d{4}-\\d{2}-\\d{2}")
+        const val MAX_JOURNAL_ITEMS_PER_SLOT = 100
     }
+
+    private data class JournalDayBounds(val zone: ZoneId, val startEpochMs: Long, val endEpochMs: Long)
 
 }

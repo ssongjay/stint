@@ -2,6 +2,7 @@ package dev.stint.server
 
 import dev.stint.shared.ApiError
 import dev.stint.shared.SaveHourPlanRequest
+import dev.stint.shared.JournalMutationRequest
 import dev.stint.shared.SaveMemoRequest
 import dev.stint.shared.SavePlanDefaultRequest
 import dev.stint.shared.SaveSubjectRequest
@@ -192,6 +193,31 @@ internal fun Application.stintModule(
                 val request = call.receive<SavePlanDefaultRequest>()
                 call.requireMatchingDevice(request.context.deviceId, request.context.deviceName) ?: return@put
                 val result = withContext(Dispatchers.IO) { repository.savePlanDefault(request) }
+                if (result.changed) events.publish(result.snapshot)
+                call.respond(result.snapshot)
+            }
+
+            get("/journal/{date}") {
+                if (!call.hasValidToken(config.authToken)) return@get
+                val device = call.requireDevice() ?: return@get
+                val date = call.parameters["date"] ?: throw ValidationException("Date is required")
+                val zone = call.request.queryParameters["zone"]
+                    ?: throw ValidationException("Time zone is required")
+                val journal = withContext(Dispatchers.IO) {
+                    repository.touchDevice(device.first, device.second)
+                    repository.journalDay(date, zone)
+                }
+                call.respond(journal)
+            }
+
+            put("/journal/{date}") {
+                if (!call.hasValidToken(config.authToken)) return@put
+                val date = call.parameters["date"] ?: throw ValidationException("Date is required")
+                val zone = call.request.queryParameters["zone"]
+                    ?: throw ValidationException("Time zone is required")
+                val request = call.receive<JournalMutationRequest>()
+                call.requireMatchingDevice(request.context.deviceId, request.context.deviceName) ?: return@put
+                val result = withContext(Dispatchers.IO) { repository.mutateJournal(date, zone, request) }
                 if (result.changed) events.publish(result.snapshot)
                 call.respond(result.snapshot)
             }

@@ -70,7 +70,9 @@ import dev.stint.shared.TimerStatus
 import kotlinx.coroutines.delay
 import kotlin.time.TimeSource
 
-private enum class MainTab { FOCUS, PLAN, RECORDS }
+private enum class MainTab(val title: String) {
+    PLAN("계획"), FOCUS("집중"), JOURNAL("기록"), RECORDS("통계"),
+}
 internal enum class SidePanel { NONE, SUBJECT, TIME, CONNECTION }
 
 /**
@@ -136,6 +138,11 @@ private fun Workbench(
 
     val tab = MainTab.entries.firstOrNull { it.name == tabName } ?: MainTab.FOCUS
     val panel = SidePanel.entries.firstOrNull { it.name == panelName } ?: SidePanel.NONE
+    val closePanel = {
+        panelName = SidePanel.NONE.name
+        editingSubjectId = null
+    }
+    ScreenBackHandler(enabled = panel != SidePanel.NONE, onBack = closePanel)
 
     val subjects = state.snapshot?.subjects.orEmpty().filterNot { it.archived }
     val draftSubjectId = if (onSelectSubject != null) externalSelectedSubjectId else localSelectedSubjectId
@@ -172,6 +179,7 @@ private fun Workbench(
                     panelName = (if (panel == SidePanel.CONNECTION) SidePanel.NONE else SidePanel.CONNECTION).name
                     editingSubjectId = null
                 },
+                onClosePanel = closePanel.takeIf { panel != SidePanel.NONE },
             )
             ThinRule()
 
@@ -180,7 +188,7 @@ private fun Workbench(
                     state = state,
                     onSave = controller::configure,
                     onTestNotification = onTestNotification,
-                    onClose = { panelName = SidePanel.NONE.name },
+                    onClose = closePanel,
                     appSettingsContent = appSettingsContent,
                 )
 
@@ -192,7 +200,7 @@ private fun Workbench(
                         selectSubject(it.id)
                         panelName = SidePanel.NONE.name
                     },
-                    onClose = { panelName = SidePanel.NONE.name },
+                    onClose = closePanel,
                 )
 
                 panel == SidePanel.TIME -> {
@@ -207,7 +215,7 @@ private fun Workbench(
                         onPause = controller::pause,
                         onSaveCurrent = { controller.setTimerDuration(it, state.snapshot?.revision) },
                         onSaveDefaults = controller::saveSubject,
-                        onClose = { panelName = SidePanel.NONE.name },
+                        onClose = closePanel,
                     )
                 }
 
@@ -237,7 +245,14 @@ private fun Workbench(
                     foldPosture = foldPosture,
                 )
 
-                else -> RecordsTab(
+                tab == MainTab.JOURNAL -> JournalTab(
+                    controller = controller,
+                    state = state,
+                    nowEpochMs = tickNow,
+                    foldPosture = foldPosture,
+                )
+
+                else -> StatisticsTab(
                     controller = controller,
                     state = state,
                     nowEpochMs = tickNow,
@@ -273,6 +288,7 @@ private fun WorkbenchHeader(
     onTab: (MainTab) -> Unit,
     onRefresh: () -> Unit,
     onConnection: () -> Unit,
+    onClosePanel: (() -> Unit)?,
 ) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val compact = maxWidth < 600.dp
@@ -288,18 +304,22 @@ private fun WorkbenchHeader(
                 }
             }
             Spacer(Modifier.width(if (compact) 6.dp else 32.dp))
-            HeaderTab("집중", tab == MainTab.FOCUS, compact) { onTab(MainTab.FOCUS) }
-            HeaderTab("계획", tab == MainTab.PLAN, compact) { onTab(MainTab.PLAN) }
-            HeaderTab("기록", tab == MainTab.RECORDS, compact) { onTab(MainTab.RECORDS) }
+            MainTab.entries.forEach { item ->
+                HeaderTab(item.title, tab == item, compact) { onTab(item) }
+            }
             Spacer(Modifier.weight(1f))
             ConnectionBadge(state.connection, state.snapshot?.timer?.controllingDeviceName, compact, onConnection)
-            TextButton(
-                onClick = onRefresh,
-                enabled = !state.working,
-                modifier = if (compact) Modifier.width(46.dp).semantics { contentDescription = "새로고침" } else Modifier,
-                contentPadding = if (compact) PaddingValues(0.dp) else ButtonDefaults.TextButtonContentPadding,
-            ) {
-                Text(if (compact) "↻" else "새로고침", style = if (compact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.labelMedium)
+            if (onClosePanel != null) {
+                ScreenCloseButton("설정 패널 닫기", onClosePanel)
+            } else {
+                TextButton(
+                    onClick = onRefresh,
+                    enabled = !state.working,
+                    modifier = if (compact) Modifier.width(48.dp).semantics { contentDescription = "새로고침" } else Modifier,
+                    contentPadding = if (compact) PaddingValues(0.dp) else ButtonDefaults.TextButtonContentPadding,
+                ) {
+                    Text(if (compact) "↻" else "새로고침", style = if (compact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.labelMedium)
+                }
             }
         }
     }

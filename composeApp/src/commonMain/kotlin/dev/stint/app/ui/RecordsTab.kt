@@ -56,7 +56,7 @@ private enum class RecordPeriod(val days: Int, val label: String) {
 }
 
 @Composable
-internal fun RecordsTab(
+internal fun StatisticsTab(
     controller: ClientController,
     state: ClientState,
     nowEpochMs: Long,
@@ -87,7 +87,7 @@ internal fun RecordsTab(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column {
-                    SectionEyebrow("기록")
+                    SectionEyebrow("통계")
                     Spacer(Modifier.height(6.dp))
                     Text("시간의 결", style = MaterialTheme.typography.headlineMedium)
                 }

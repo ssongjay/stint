@@ -42,8 +42,9 @@ class MySqlRepositoryIntegrationTest {
             connection.createStatement().use { statement ->
                 statement.execute("SET FOREIGN_KEY_CHECKS=0")
                 listOf(
-                    "processed_commands", "hour_plans", "recent_memos", "focus_sessions", "devices",
-                    "timer_state", "subjects", "plan_state", "app_state",
+                    "processed_commands", "journal_orders", "journal_observations", "hour_plans",
+                    "recent_memos", "focus_sessions", "devices", "timer_state", "subjects",
+                    "journal_state", "plan_state", "app_state",
                 )
                     .forEach { statement.execute("TRUNCATE TABLE $it") }
                 statement.execute("SET FOREIGN_KEY_CHECKS=1")

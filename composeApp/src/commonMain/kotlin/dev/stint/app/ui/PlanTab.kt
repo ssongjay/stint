@@ -21,6 +21,7 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -85,12 +86,14 @@ internal fun PlanTab(
     var selectedHour by remember { mutableStateOf<Int?>(null) }
     var highlighted by remember { mutableStateOf<Int?>(null) }
     var draft by remember { mutableStateOf<HourPlanDraft?>(null) }
+    var savedDraft by remember { mutableStateOf<HourPlanDraft?>(null) }
     var expectedPlanRevision by remember { mutableLongStateOf(0L) }
     var selectedPhase by remember { mutableIntStateOf(-1) }
     var phaseMinutesText by remember { mutableStateOf("") }
     var defaultPanel by remember { mutableStateOf(false) }
     var pendingSave by remember { mutableStateOf<PendingPlanSave?>(null) }
     var planConflict by remember { mutableStateOf(false) }
+    var confirmClose by remember { mutableStateOf(false) }
 
     val planning = state.planning
     val day = planning.day?.takeIf { it.date == selectedDate.toString() }
@@ -100,8 +103,10 @@ internal fun PlanTab(
         selectedHour = null
         selectedPhase = -1
         draft = null
+        savedDraft = null
         pendingSave = null
         planConflict = false
+        confirmClose = false
         controller.selectPlanDate(selectedDate.toString())
     }
     DisposableEffect(controller) {
@@ -118,10 +123,13 @@ internal fun PlanTab(
                 if (saved == null) {
                     selectedHour = null
                     draft = null
+                    savedDraft = null
                     selectedPhase = -1
                     highlighted = null
                 } else {
-                    draft = saved.toDraft(pending.hour, day.defaultCycle)
+                    val applied = saved.toDraft(pending.hour, day.defaultCycle)
+                    draft = applied
+                    savedDraft = applied
                 }
             } else {
                 pendingSave = null
@@ -143,7 +151,9 @@ internal fun PlanTab(
     fun openHour(hour: Int) {
         val currentDay = day ?: return
         selectedHour = hour
-        draft = currentDay.hours.firstOrNull { it.hour == hour }.toDraft(hour, currentDay.defaultCycle)
+        val initial = currentDay.hours.firstOrNull { it.hour == hour }.toDraft(hour, currentDay.defaultCycle)
+        draft = initial
+        savedDraft = initial
         expectedPlanRevision = currentDay.revision
         selectedPhase = -1
         highlighted = null
@@ -152,16 +162,38 @@ internal fun PlanTab(
     fun closeHour() {
         selectedHour = null
         draft = null
+        savedDraft = null
         selectedPhase = -1
         highlighted = null
         pendingSave = null
         planConflict = false
+        confirmClose = false
+    }
+    fun closeEditor() {
+        when {
+            selectedPhase >= 0 -> selectedPhase = -1
+            defaultPanel -> defaultPanel = false
+            planning.saving -> Unit
+            draft != savedDraft -> confirmClose = true
+            else -> closeHour()
+        }
     }
     fun saveHour(plan: HourPlan?) {
         val hour = selectedHour ?: return
         val expected = expectedPlanRevision
         pendingSave = PendingPlanSave(hour, expected, plan)
         controller.saveHourPlan(selectedDate.toString(), hour, plan, expected)
+    }
+
+    ScreenBackHandler(enabled = selectedHour != null || defaultPanel, onBack = ::closeEditor)
+    if (confirmClose) {
+        AlertDialog(
+            onDismissRequest = { confirmClose = false },
+            title = { Text("계획 편집을 닫을까요?") },
+            text = { Text("저장하지 않은 변경이 있어요.") },
+            confirmButton = { TextButton(onClick = ::closeHour) { Text("변경 버리기") } },
+            dismissButton = { TextButton(onClick = { confirmClose = false }) { Text("계속 편집") } },
+        )
     }
 
     val clockDraft = draft?.let { current ->
@@ -192,7 +224,7 @@ internal fun PlanTab(
                     highlighted = null
                 }
             },
-            onBack = ::closeHour,
+            onBack = ::closeEditor,
         )
     }
     val details: @Composable (Modifier, Boolean) -> Unit = { modifier, scrollable ->
@@ -220,14 +252,14 @@ internal fun PlanTab(
                         draft = editingDraft.withPhaseMinutes(selectedPhase, minutes) ?: return@PhaseEditor
                         selectedPhase = -1
                     },
-                    onClose = { selectedPhase = -1 },
+                    onClose = ::closeEditor,
                 )
                 defaultPanel -> PlanDefaultPanel(
                     day = day,
                     enabled = connected,
                     saving = planning.saving,
                     onCycle = { cycle -> day?.let { controller.savePlanDefault(cycle, it.revision) } },
-                    onClose = { defaultPanel = false },
+                    onClose = ::closeEditor,
                 )
                 editingDraft != null && selectedHour != null -> HourPlanEditor(
                     draft = editingDraft,
@@ -246,13 +278,15 @@ internal fun PlanTab(
                     onReload = {
                         val hour = selectedHour ?: return@HourPlanEditor
                         val latest = day ?: return@HourPlanEditor
-                        draft = latest.hours.firstOrNull { it.hour == hour }.toDraft(hour, latest.defaultCycle)
+                        val loaded = latest.hours.firstOrNull { it.hour == hour }.toDraft(hour, latest.defaultCycle)
+                        draft = loaded
+                        savedDraft = loaded
                         expectedPlanRevision = latest.revision
                         selectedPhase = -1
                         pendingSave = null
                         planConflict = false
                     },
-                    onClose = ::closeHour,
+                    onClose = ::closeEditor,
                 )
                 else -> DayPlanOverview(
                     day = day,
@@ -323,7 +357,17 @@ private fun PlanningClock(
         if (selectedHour == null) {
             PeriodSwitch(period, onPeriod)
         } else {
-            TextButton(onClick = onBack) { Text("‹ ${if (selectedHour < 12) "오전" else "오후"} 시간표") }
+            Box(Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                TextButton(onClick = onBack, modifier = Modifier.align(Alignment.Center)) {
+                    Text(
+                        if (selectedPhase >= 0) "‹ 한 시간 설정"
+                        else "‹ ${if (selectedHour < 12) "오전" else "오후"} 시간표",
+                    )
+                }
+                Box(Modifier.align(Alignment.CenterEnd)) {
+                    ScreenCloseButton(if (selectedPhase >= 0) "구간 편집 닫기" else "계획 편집 닫기", onBack)
+                }
+            }
         }
         Spacer(Modifier.height(4.dp))
         val segments = if (draft == null) {
@@ -492,7 +536,11 @@ private fun DayPlanOverview(
 
 @Composable
 private fun PlanDefaultPanel(day: DayPlan?, enabled: Boolean, saving: Boolean, onCycle: (PlanCycle) -> Unit, onClose: () -> Unit) {
-    TextButton(onClick = onClose) { Text("‹ 일정 목록") }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        TextButton(onClick = onClose) { Text("‹ 일정 목록") }
+        Spacer(Modifier.weight(1f))
+        ScreenCloseButton("기본 사이클 닫기", onClose)
+    }
     Text("기본 사이클", style = MaterialTheme.typography.titleLarge)
     Spacer(Modifier.height(12.dp))
     CycleChoices(day?.defaultCycle ?: PlanCycle.FIFTEEN_FIVE, enabled && !saving, onCycle)

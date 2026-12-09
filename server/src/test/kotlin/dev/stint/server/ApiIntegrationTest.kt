@@ -3,6 +3,9 @@ package dev.stint.server
 import dev.stint.shared.MutationContext
 import dev.stint.shared.DayPlan
 import dev.stint.shared.HourPlan
+import dev.stint.shared.JournalChange
+import dev.stint.shared.JournalDay
+import dev.stint.shared.JournalMutationRequest
 import dev.stint.shared.PlanCycle
 import dev.stint.shared.SaveHourPlanRequest
 import dev.stint.shared.SavePlanDefaultRequest
@@ -23,8 +26,11 @@ import io.ktor.server.testing.testApplication
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.jupiter.api.Assumptions.assumeTrue
+import java.time.LocalDate
+import java.time.ZoneId
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 class ApiIntegrationTest {
     @Test
@@ -180,6 +186,132 @@ class ApiIntegrationTest {
         }
     }
 
+    @Test
+    fun `journal routes save ten minute observations and reject stale or invalid ordering`() {
+        val testConfig = testConfigOrSkip()
+        val database = Database(testConfig)
+        reset(database)
+        val sessionStart = LocalDate.parse("2026-12-09")
+            .atTime(15, 14)
+            .atZone(ZoneId.of("Asia/Seoul"))
+            .toInstant()
+            .toEpochMilli()
+        database.connection().use { connection ->
+            connection.prepareStatement(
+                """
+                INSERT INTO focus_sessions(
+                  id, subject_id, started_at_ms, ended_at_ms, duration_seconds, mode, memo, device_name, created_at_ms
+                ) VALUES ('journal-session', 'study', ?, ?, 1500, 'COUNTDOWN', '시작했다', 'Test', ?)
+                """.trimIndent(),
+            ).use { statement ->
+                statement.setLong(1, sessionStart)
+                statement.setLong(2, sessionStart + 1_500_000)
+                statement.setLong(3, sessionStart + 1_500_000)
+                statement.executeUpdate()
+            }
+        }
+        val json = Json { ignoreUnknownKeys = true }
+        val authenticated: io.ktor.client.request.HttpRequestBuilder.() -> Unit = {
+            header(HttpHeaders.Authorization, "Bearer ${testConfig.authToken}")
+            header("X-Device-Id", "journal-device")
+            header("X-Device-Name", "Journal%20device")
+        }
+
+        testApplication {
+            application { stintModule(testConfig, database, Clock { 1_796_780_000_000 }) }
+
+            assertEquals(
+                HttpStatusCode.BadRequest,
+                client.get("/v1/journal/2026-12-09") { authenticated() }.status,
+            )
+            val emptyResponse = client.get("/v1/journal/2026-12-09?zone=Asia%2FSeoul") { authenticated() }
+            assertEquals(HttpStatusCode.OK, emptyResponse.status)
+            val empty = json.decodeFromString<JournalDay>(emptyResponse.bodyAsText())
+            assertEquals(0, empty.revision)
+            assertTrue(empty.observations.isEmpty())
+            assertEquals("journal-session", empty.sessions.single().id)
+
+            val snapshot = json.decodeFromString<Snapshot>(
+                client.get("/v1/snapshot") { authenticated() }.bodyAsText(),
+            )
+            val request = JournalMutationRequest(
+                context = MutationContext("journal-save", snapshot.revision, "journal-device", "Journal device"),
+                expectedJournalRevision = empty.revision,
+                change = JournalChange.SaveObservation("entry-1", 15 * 60 + 10, " 막막해서 영상을 봤다. "),
+            )
+            val savedResponse = client.put("/v1/journal/2026-12-09?zone=Asia%2FSeoul") {
+                authenticated()
+                contentType(ContentType.Application.Json)
+                setBody(Json.encodeToString(request))
+            }
+            assertEquals(HttpStatusCode.OK, savedResponse.status)
+            val saved = json.decodeFromString<Snapshot>(savedResponse.bodyAsText())
+            assertEquals(1, saved.journalRevision)
+
+            val staleResponse = client.put("/v1/journal/2026-12-09?zone=Asia%2FSeoul") {
+                authenticated()
+                contentType(ContentType.Application.Json)
+                setBody(Json.encodeToString(request.copy(context = request.context.copy(commandId = "journal-stale"))))
+            }
+            assertEquals(HttpStatusCode.Conflict, staleResponse.status)
+
+            val invalidOrder = request.copy(
+                context = request.context.copy(commandId = "journal-invalid", expectedRevision = saved.revision),
+                expectedJournalRevision = 1,
+                change = JournalChange.ReorderSlot(15 * 60 + 10, listOf("observation:missing")),
+            )
+            val invalidOrderResponse = client.put("/v1/journal/2026-12-09?zone=Asia%2FSeoul") {
+                authenticated()
+                contentType(ContentType.Application.Json)
+                setBody(Json.encodeToString(invalidOrder))
+            }
+            assertEquals(HttpStatusCode.BadRequest, invalidOrderResponse.status)
+
+            var current = saved
+            suspend fun mutate(commandId: String, change: JournalChange): Snapshot {
+                val mutation = request.copy(
+                    context = request.context.copy(commandId = commandId, expectedRevision = current.revision),
+                    expectedJournalRevision = current.journalRevision ?: error("Missing journal revision"),
+                    change = change,
+                )
+                val response = client.put("/v1/journal/2026-12-09?zone=Asia%2FSeoul") {
+                    authenticated()
+                    contentType(ContentType.Application.Json)
+                    setBody(Json.encodeToString(mutation))
+                }
+                assertEquals(HttpStatusCode.OK, response.status)
+                return json.decodeFromString<Snapshot>(response.bodyAsText()).also { current = it }
+            }
+
+            mutate("journal-save-second", JournalChange.SaveObservation("entry-2", 15 * 60 + 10, "잠깐 쉬었다."))
+            mutate(
+                "journal-reorder",
+                JournalChange.ReorderSlot(
+                    15 * 60 + 10,
+                    listOf("session:journal-session", "observation:entry-2", "observation:entry-1"),
+                ),
+            )
+            mutate("journal-edit", JournalChange.SaveObservation("entry-1", 15 * 60 + 10, "마음을 다시 살폈다."))
+
+            val afterEdit = json.decodeFromString<JournalDay>(
+                client.get("/v1/journal/2026-12-09?zone=Asia%2FSeoul") { authenticated() }.bodyAsText(),
+            )
+            assertEquals(
+                listOf("session:journal-session", "observation:entry-2", "observation:entry-1"),
+                afterEdit.orders.single().itemIds,
+            )
+
+            mutate("journal-move", JournalChange.SaveObservation("entry-1", 15 * 60 + 20, "마음을 다시 살폈다."))
+
+            val actual = json.decodeFromString<JournalDay>(
+                client.get("/v1/journal/2026-12-09?zone=Asia%2FSeoul") { authenticated() }.bodyAsText(),
+            )
+            assertEquals("마음을 다시 살폈다.", actual.observations.first { it.id == "entry-1" }.text)
+            assertEquals(15 * 60 + 20, actual.observations.first { it.id == "entry-1" }.minuteOfDay)
+            assertEquals(listOf("session:journal-session", "observation:entry-2"), actual.orders.single().itemIds)
+        }
+    }
+
     private fun testConfigOrSkip(): ServerConfig {
         val url = System.getenv("STINT_TEST_DB_URL")
         val user = System.getenv("STINT_TEST_DB_USER")
@@ -194,8 +326,9 @@ class ApiIntegrationTest {
             connection.createStatement().use { statement ->
                 statement.execute("SET FOREIGN_KEY_CHECKS=0")
                 listOf(
-                    "processed_commands", "hour_plans", "recent_memos", "focus_sessions", "devices",
-                    "timer_state", "subjects", "plan_state", "app_state",
+                    "processed_commands", "journal_orders", "journal_observations", "hour_plans",
+                    "recent_memos", "focus_sessions", "devices", "timer_state", "subjects",
+                    "journal_state", "plan_state", "app_state",
                 )
                     .forEach { statement.execute("TRUNCATE TABLE $it") }
                 statement.execute("SET FOREIGN_KEY_CHECKS=1")

@@ -74,6 +74,7 @@ data class Snapshot(
     val devices: List<DeviceInfo> = emptyList(),
     val recentMemos: List<String> = emptyList(),
     val planRevision: Long? = null,
+    val journalRevision: Long? = null,
 )
 
 /**

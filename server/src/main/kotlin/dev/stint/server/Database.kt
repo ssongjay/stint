@@ -88,6 +88,8 @@ class Database(private val config: ServerConfig) : AutoCloseable {
         connection.prepareStatement(
             "INSERT IGNORE INTO plan_state(id, revision, default_cycle) VALUES (1, 0, 'FIFTEEN_FIVE')",
         ).use { it.executeUpdate() }
+        connection.prepareStatement("INSERT IGNORE INTO journal_state(id, revision) VALUES (1, 0)")
+            .use { it.executeUpdate() }
         connection.prepareStatement(
             """
             INSERT IGNORE INTO timer_state(
@@ -253,6 +255,32 @@ class Database(private val config: ServerConfig) : AutoCloseable {
           study_minutes VARCHAR(64) NOT NULL,
           updated_at_ms BIGINT NOT NULL,
           PRIMARY KEY(plan_date, plan_hour)
+        ) ENGINE=InnoDB
+        """.trimIndent(),
+        """
+        CREATE TABLE IF NOT EXISTS journal_state (
+          id TINYINT PRIMARY KEY,
+          revision BIGINT NOT NULL
+        ) ENGINE=InnoDB
+        """.trimIndent(),
+        """
+        CREATE TABLE IF NOT EXISTS journal_observations (
+          id VARCHAR(64) PRIMARY KEY,
+          journal_date CHAR(10) NOT NULL,
+          minute_of_day SMALLINT NOT NULL,
+          observation_text TEXT NOT NULL,
+          created_at_ms BIGINT NOT NULL,
+          updated_at_ms BIGINT NOT NULL,
+          INDEX idx_journal_observation_date_slot(journal_date, minute_of_day, created_at_ms)
+        ) ENGINE=InnoDB
+        """.trimIndent(),
+        """
+        CREATE TABLE IF NOT EXISTS journal_orders (
+          journal_date CHAR(10) NOT NULL,
+          minute_of_day SMALLINT NOT NULL,
+          item_ids TEXT NOT NULL,
+          updated_at_ms BIGINT NOT NULL,
+          PRIMARY KEY(journal_date, minute_of_day)
         ) ENGINE=InnoDB
         """.trimIndent(),
     )

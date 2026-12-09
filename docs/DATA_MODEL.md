@@ -14,6 +14,9 @@ server/src/main/kotlin/dev/stint/server/Database.kt다.
 | recent_memos | 최근 저장 회고의 SHA-256·본문·사용 revision. 중복 없이 최대 5개 |
 | plan_state | 계획 revision과 전 기기에 적용되는 기본 사이클 |
 | hour_plans | 날짜·시각으로 구분한 한 시간 제목, 사이클 유형과 각 회차의 공부 분 |
+| journal_state | 관찰 기록과 표시 순서의 revision |
+| journal_observations | 현지 날짜, 10분 구간 시작 분, 본문, 서버 작성 시각 |
+| journal_orders | 순서를 바꾼 날짜·구간에 속한 항목 ID 목록 |
 
 ## 변경 처리
 
@@ -55,6 +58,15 @@ accepted snapshot 저장은 같은 mutex에서 처리해 이전 서버 응답이
 `PUT /v1/plans/default`로 저장한다. 저장 요청은 읽을 때의 계획 revision과
 명령 ID를 보낸다. 먼저 저장한 변경이 있으면 충돌을 반환하고, 재전송된 명령은
 한 번만 적용한다. 기존 DB에는 계획 테이블을 추가한다.
+
+## 기록
+
+`GET /v1/journal/{date}?zone={zone}`에서 관찰, 지정한 표시 순서, 현지 날짜에
+시작한 집중 세션과 회고를 조회한다. 관찰의 구간은 하루 중 10분 단위 시작 분으로
+저장하고 작성 시각은 epoch milliseconds로 보관한다. 구간 내 표시 순서는 관찰
+ID와 세션 ID를 함께 참조한다. 기록 수정과 순서 변경은 같은 경로에 PUT으로 보내며
+별도 기록 revision과 명령 ID로 충돌 및 재전송을 처리한다. WebSocket 스냅샷은
+기록 revision을 보내고, 기록 화면이 열려 있으면 선택한 날짜를 다시 조회한다.
 
 ## 비밀과 캐시
 
