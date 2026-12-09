@@ -198,6 +198,16 @@ internal fun TimeSettingsPanel(
                 suffix = "회",
                 enabled = canMutate,
             )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                if (subject?.longBreakEnabled == true) {
+                    "${subject.longBreakEvery}번째 집중 뒤 긴 휴식에 사용해요."
+                } else {
+                    "긴 휴식 포함을 켜기 전까지는 짧은 휴식만 사용해요. 설정값은 그대로 보관돼요."
+                },
+                color = InkMuted,
+                style = MaterialTheme.typography.labelSmall,
+            )
             defaultsError?.let {
                 Spacer(Modifier.height(12.dp))
                 Text(it, color = ErrorRed, style = MaterialTheme.typography.bodyMedium)

@@ -40,6 +40,7 @@ class Database(private val config: ServerConfig) : AutoCloseable {
                     connection.createStatement().use { it.execute(sql) }
                 }
                 ensureSubjectFlowColumns(connection)
+                ensureFocusCycleColumns(connection)
                 seed(connection)
                 seedRecentMemos(connection)
                 connection.commit()
@@ -56,29 +57,44 @@ class Database(private val config: ServerConfig) : AutoCloseable {
     private fun ensureSubjectFlowColumns(connection: Connection) {
         ensureColumn(
             connection,
+            table = "subjects",
             column = "pomodoro_enabled",
             definition = "BOOLEAN NOT NULL DEFAULT TRUE",
         )
         ensureColumn(
             connection,
+            table = "subjects",
             column = "auto_start_break",
             definition = "BOOLEAN NOT NULL DEFAULT TRUE",
         )
+        ensureColumn(
+            connection,
+            table = "subjects",
+            column = "long_break_enabled",
+            definition = "BOOLEAN NOT NULL DEFAULT FALSE",
+        )
     }
 
-    private fun ensureColumn(connection: Connection, column: String, definition: String) {
+    private fun ensureFocusCycleColumns(connection: Connection) {
+        ensureColumn(connection, "timer_state", "focus_cycle_date", "CHAR(10)")
+        ensureColumn(connection, "timer_state", "focus_cycle_zone", "VARCHAR(64)")
+        ensureColumn(connection, "timer_state", "focus_cycle_completed", "INT")
+    }
+
+    private fun ensureColumn(connection: Connection, table: String, column: String, definition: String) {
         val exists = connection.prepareStatement(
             """
             SELECT 1 FROM information_schema.columns
-            WHERE table_schema = DATABASE() AND table_name = 'subjects' AND column_name = ?
+            WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?
             """.trimIndent(),
         ).use { statement ->
-            statement.setString(1, column)
+            statement.setString(1, table)
+            statement.setString(2, column)
             statement.executeQuery().use { it.next() }
         }
         if (!exists) {
             connection.createStatement().use { statement ->
-                statement.execute("ALTER TABLE subjects ADD COLUMN $column $definition")
+                statement.execute("ALTER TABLE $table ADD COLUMN $column $definition")
             }
         }
     }
@@ -180,6 +196,7 @@ class Database(private val config: ServerConfig) : AutoCloseable {
           archived BOOLEAN NOT NULL DEFAULT FALSE,
           pomodoro_enabled BOOLEAN NOT NULL DEFAULT TRUE,
           auto_start_break BOOLEAN NOT NULL DEFAULT TRUE,
+          long_break_enabled BOOLEAN NOT NULL DEFAULT FALSE,
           created_at_ms BIGINT NOT NULL
         ) ENGINE=InnoDB
         """.trimIndent(),
@@ -196,6 +213,9 @@ class Database(private val config: ServerConfig) : AutoCloseable {
           running_since_ms BIGINT,
           started_at_ms BIGINT,
           completed_focus_count INT NOT NULL,
+          focus_cycle_date CHAR(10),
+          focus_cycle_zone VARCHAR(64),
+          focus_cycle_completed INT,
           controlling_device_id VARCHAR(128),
           controlling_device_name VARCHAR(128),
           CONSTRAINT fk_timer_subject FOREIGN KEY (subject_id) REFERENCES subjects(id)

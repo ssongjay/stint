@@ -8,6 +8,7 @@ import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import dev.stint.app.ui.StintApp
 import dev.stint.shared.ClientController
+import dev.stint.shared.AppBackground
 import dev.stint.shared.ClientState
 import dev.stint.shared.ConnectionSettings
 import dev.stint.shared.ConnectionStatus
@@ -169,6 +170,11 @@ private class FakePomodoroController(
     }
 
     override fun skipBreak() = finish()
+    override fun resetFocusCycle(subjectId: String) = mutateTimer { timer ->
+        if (timer.status == TimerStatus.IDLE && timer.subjectId == subjectId) {
+            timer.copy(focusCycle = timer.focusCycle?.copy(completed = 0))
+        } else timer
+    }
 
     override fun setTimerDuration(targetSeconds: Int, expectedRevision: Long?) = mutateTimer { timer ->
         timer.copy(targetSeconds = targetSeconds)
@@ -191,6 +197,9 @@ private class FakePomodoroController(
 
     override fun setClockStyle(style: TimerClockStyle) {
         mutable.value = mutable.value.copy(clockStyle = style)
+    }
+    override fun setBackground(background: AppBackground) {
+        mutable.value = mutable.value.copy(background = background)
     }
 
     override fun close() = scope.cancel()

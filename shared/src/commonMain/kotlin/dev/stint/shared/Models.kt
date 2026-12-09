@@ -12,7 +12,7 @@ enum class TimerPhase { FOCUS, SHORT_BREAK, LONG_BREAK }
 enum class TimerStatus { IDLE, RUNNING, PAUSED }
 
 @Serializable
-enum class TimerAction { START, PAUSE, RESUME, FINISH, SKIP_BREAK, SET_DURATION }
+enum class TimerAction { START, PAUSE, RESUME, FINISH, SKIP_BREAK, SET_DURATION, RESET_CYCLE }
 
 @Serializable
 data class Subject(
@@ -26,6 +26,15 @@ data class Subject(
     val archived: Boolean = false,
     val pomodoroEnabled: Boolean = true,
     val autoStartBreak: Boolean = true,
+    val longBreakEnabled: Boolean = false,
+)
+
+/** The active subject's long-break progress for one local day. */
+@Serializable
+data class FocusCycle(
+    val date: String,
+    val zoneId: String,
+    val completed: Int = 0,
 )
 
 @Serializable
@@ -42,6 +51,7 @@ data class TimerState(
     val completedFocusCount: Int = 0,
     val controllingDeviceId: String? = null,
     val controllingDeviceName: String? = null,
+    val focusCycle: FocusCycle? = null,
 )
 
 /** 완료된 집중의 시간 기록이다. 진행 중인 [TimerState]와 구분하며 회고는 완료 후에도 편집할 수 있다. */
@@ -97,6 +107,7 @@ data class TimerCommand(
     val mode: TimerMode = TimerMode.COUNTDOWN,
     val focusSeconds: Int? = null,
     val targetSeconds: Int? = null,
+    val focusCycleZoneId: String? = null,
 )
 
 @Serializable
@@ -109,6 +120,8 @@ data class SaveSubjectRequest(
      * that were saved by a newer client.
      */
     val includesFlowSettings: Boolean = false,
+    /** Clients that support optional long breaks explicitly opt in to updating this setting. */
+    val includesLongBreakSetting: Boolean = false,
 )
 
 @Serializable

@@ -61,7 +61,6 @@ import androidx.compose.ui.window.rememberWindowState
 import dev.stint.app.ui.Clay
 import dev.stint.app.ui.Ink
 import dev.stint.app.ui.InkMuted
-import dev.stint.app.ui.Paper
 import dev.stint.app.ui.Rule
 import dev.stint.app.ui.Forest
 import dev.stint.app.ui.focusSubjectChoice
@@ -69,6 +68,7 @@ import dev.stint.app.ui.formatDuration
 import dev.stint.app.ui.parseSubjectColor
 import dev.stint.app.ui.TimerClockVisual
 import dev.stint.app.ui.WorkbenchTheme
+import dev.stint.app.ui.canvasColor
 import dev.stint.shared.ClientController
 import dev.stint.shared.ConnectionStatus
 import dev.stint.shared.TimerClockStyle
@@ -237,7 +237,7 @@ private fun TimerPopoverContent(
     Surface(
         modifier = Modifier.fillMaxSize().padding(5.dp),
         shape = RoundedCornerShape(22.dp),
-        color = Paper,
+        color = state.background.canvasColor(),
         contentColor = Ink,
         border = BorderStroke(1.dp, Rule.copy(alpha = .8f)),
         shadowElevation = 10.dp,

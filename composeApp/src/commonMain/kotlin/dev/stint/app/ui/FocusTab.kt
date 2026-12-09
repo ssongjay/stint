@@ -84,6 +84,12 @@ internal fun FocusTab(
     val selectedMode = TimerMode.entries.firstOrNull { it.name == selectedModeName } ?: TimerMode.COUNTDOWN
     var dialAdjusting by remember { mutableStateOf(false) }
     val actionAvailability = timerActionAvailability(state.connection, state.working, dialAdjusting)
+    val cyclePresentation = focusCyclePresentation(
+        timer = timer,
+        subject = activeSubject,
+        selectedMode = selectedMode,
+        today = localDate(nowEpochMs).toString(),
+    )
 
     if (subjects.isEmpty()) {
         EmptySubjects(onAddSubject)
@@ -121,6 +127,9 @@ internal fun FocusTab(
                 onResume = controller::resume,
                 onFinish = controller::finish,
                 onSkipBreak = controller::skipBreak,
+                cyclePresentation = cyclePresentation,
+                totalCompleted = timer.completedFocusCount,
+                onResetCycle = { activeSubject?.let { controller.resetFocusCycle(it.id) } },
                 onTimeSettings = onTimeSettings,
             )
             activeSubject?.let { subject ->
@@ -182,6 +191,7 @@ internal fun FocusTab(
                 hingeHeightDp = foldPosture.hingeHeightDp,
                 onDialAdjustingChange = { dialAdjusting = it },
                 actionAvailability = actionAvailability,
+                cyclePresentation = cyclePresentation,
             )
 
             foldGeometry.validBook -> Row(Modifier.fillMaxSize()) {
@@ -247,6 +257,7 @@ private fun TabletopFocus(
     hingeHeightDp: Float,
     onDialAdjustingChange: (Boolean) -> Unit,
     actionAvailability: TimerActionAvailability,
+    cyclePresentation: FocusCyclePresentation,
 ) {
     val timer = state.snapshot?.timer ?: TimerState()
     val start: () -> Unit = {
@@ -317,6 +328,9 @@ private fun TabletopFocus(
                     onResume = controller::resume,
                     onFinish = controller::finish,
                     onSkipBreak = controller::skipBreak,
+                    cyclePresentation = cyclePresentation,
+                    totalCompleted = timer.completedFocusCount,
+                    onResetCycle = { activeSubject?.let { controller.resetFocusCycle(it.id) } },
                 )
                 TextButton(
                     onClick = onTimeSettings,
@@ -374,6 +388,9 @@ private fun TimerWorkbench(
     onResume: () -> Unit,
     onFinish: () -> Unit,
     onSkipBreak: () -> Unit,
+    cyclePresentation: FocusCyclePresentation,
+    totalCompleted: Int,
+    onResetCycle: () -> Unit,
     onTimeSettings: () -> Unit,
 ) {
     TimerReadout(
@@ -403,6 +420,9 @@ private fun TimerWorkbench(
         onResume = onResume,
         onFinish = onFinish,
         onSkipBreak = onSkipBreak,
+        cyclePresentation = cyclePresentation,
+        totalCompleted = totalCompleted,
+        onResetCycle = onResetCycle,
     )
 }
 
@@ -559,11 +579,24 @@ private fun TimerActions(
     onResume: () -> Unit,
     onFinish: () -> Unit,
     onSkipBreak: () -> Unit,
+    cyclePresentation: FocusCyclePresentation,
+    totalCompleted: Int,
+    onResetCycle: () -> Unit,
 ) {
     val status = timer.status
     val shownMode = if (status == TimerStatus.IDLE) selectedMode else timer.mode
     val primaryLabel = primaryTimerActionLabel(timer, shownMode, actionAvailability.operationPending)
     val primaryModifier = Modifier.height(52.dp)
+    if (status == TimerStatus.IDLE && timer.phase == TimerPhase.FOCUS && subject != null) {
+        Text(
+            "선택한 주제 · ${subject.name}",
+            color = InkMuted,
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(Modifier.height(6.dp))
+    }
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         when {
             status == TimerStatus.IDLE && timer.phase == TimerPhase.FOCUS -> {
@@ -593,9 +626,14 @@ private fun TimerActions(
         Spacer(Modifier.height(14.dp))
         Text("오프라인에서는 시간을 계속 보여주지만 조작은 연결 후 가능해요.", color = InkMuted, style = MaterialTheme.typography.bodyMedium)
     }
-    if (timer.completedFocusCount > 0) {
+    if (cyclePresentation.visible || totalCompleted > 0) {
         Spacer(Modifier.height(28.dp))
-        CycleMarks(timer.completedFocusCount, subject?.longBreakEvery ?: 4)
+        CycleProgress(
+            presentation = cyclePresentation,
+            totalCompleted = totalCompleted,
+            canMutate = actionAvailability.canMutate,
+            onReset = onResetCycle,
+        )
     }
 }
 
@@ -657,16 +695,78 @@ private fun ModeSwitch(mode: TimerMode, onMode: (TimerMode) -> Unit) {
 }
 
 @Composable
-private fun CycleMarks(completed: Int, interval: Int) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("이번 흐름", color = InkMuted, style = MaterialTheme.typography.labelMedium)
-        Spacer(Modifier.width(12.dp))
-        repeat(interval.coerceIn(2, 8)) { index ->
-            val filled = index < completed % interval
-            Box(Modifier.padding(end = 7.dp).size(9.dp).clip(CircleShape).background(if (filled) Forest else Rule))
+private fun CycleProgress(
+    presentation: FocusCyclePresentation,
+    totalCompleted: Int,
+    canMutate: Boolean,
+    onReset: () -> Unit,
+) {
+    Column {
+        if (presentation.visible) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "사이클 ${presentation.completed}/${presentation.interval}",
+                    color = InkMuted,
+                    style = MaterialTheme.typography.labelMedium,
+                )
+                Spacer(Modifier.width(12.dp))
+                if (presentation.interval <= 8) {
+                    repeat(presentation.interval) { index ->
+                        Box(
+                            Modifier.padding(end = 7.dp).size(9.dp).clip(CircleShape)
+                                .background(if (index < presentation.completed) Forest else Rule),
+                        )
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                if (presentation.canReset) {
+                    TextButton(
+                        onClick = onReset,
+                        enabled = canMutate,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) { Text("새 사이클") }
+                }
+            }
         }
-        Text("${completed}회 완료", color = InkMuted, style = MaterialTheme.typography.labelMedium)
+        if (totalCompleted > 0) {
+            Text("누적 ${totalCompleted}회 완료", color = InkMuted, style = MaterialTheme.typography.labelSmall)
+        }
     }
+}
+
+internal data class FocusCyclePresentation(
+    val visible: Boolean,
+    val completed: Int,
+    val interval: Int,
+    val canReset: Boolean,
+)
+
+internal fun focusCyclePresentation(
+    timer: TimerState,
+    subject: Subject?,
+    selectedMode: TimerMode,
+    today: String,
+): FocusCyclePresentation {
+    val interval = (subject?.longBreakEvery ?: 4).coerceIn(2, 12)
+    val actualMode = if (timer.status == TimerStatus.IDLE) selectedMode else timer.mode
+    val eligible = subject != null && subject.pomodoroEnabled && subject.longBreakEnabled &&
+        actualMode == TimerMode.COUNTDOWN
+    val cycle = timer.focusCycle
+    val sameSubject = subject != null && timer.subjectId == subject.id
+    val sameDay = cycle?.date == today
+    val active = timer.status != TimerStatus.IDLE
+    val completed = when {
+        !eligible || cycle == null || !sameSubject -> 0
+        active -> cycle.completed.coerceIn(0, interval)
+        !sameDay || cycle.completed >= interval -> 0
+        else -> cycle.completed.coerceIn(0, interval)
+    }
+    return FocusCyclePresentation(
+        visible = eligible,
+        completed = completed,
+        interval = interval,
+        canReset = eligible && !active && sameSubject && sameDay && completed > 0,
+    )
 }
 
 @Composable
@@ -675,7 +775,16 @@ private fun SubjectSummary(subject: Subject?, onEdit: () -> Unit) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Column {
             Text("${formatDuration(subject.focusSeconds)} 집중", style = MaterialTheme.typography.titleMedium)
-            Text("짧은 휴식 ${formatDuration(subject.shortBreakSeconds)} · ${subject.longBreakEvery}회마다 긴 휴식", color = InkMuted, style = MaterialTheme.typography.bodyMedium)
+            Text(
+                if (subject.pomodoroEnabled && subject.longBreakEnabled) {
+                    "짧은 휴식 ${formatDuration(subject.shortBreakSeconds)} · " +
+                        "${subject.longBreakEvery}회마다 ${formatDuration(subject.longBreakSeconds)} 긴 휴식"
+                } else {
+                    "짧은 휴식 ${formatDuration(subject.shortBreakSeconds)}"
+                },
+                color = InkMuted,
+                style = MaterialTheme.typography.bodyMedium,
+            )
         }
         Spacer(Modifier.weight(1f))
         TextButton(onClick = onEdit) { Text("주제 설정") }

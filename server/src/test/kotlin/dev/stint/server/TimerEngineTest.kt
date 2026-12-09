@@ -1,5 +1,6 @@
 package dev.stint.server
 
+import dev.stint.shared.FocusCycle
 import dev.stint.shared.Subject
 import dev.stint.shared.TimerMode
 import dev.stint.shared.TimerPhase
@@ -19,6 +20,7 @@ class TimerEngineTest {
         shortBreakSeconds = 3,
         longBreakSeconds = 5,
         longBreakEvery = 2,
+        longBreakEnabled = true,
     )
 
     @Test
@@ -45,7 +47,10 @@ class TimerEngineTest {
 
     @Test
     fun `focus completion records once and starts the proper break at the deadline`() {
-        val timer = runningTimer(runningSince = 1_000).copy(completedFocusCount = 1)
+        val timer = runningTimer(runningSince = 1_000).copy(
+            completedFocusCount = 1,
+            focusCycle = FocusCycle("2026-12-09", "Asia/Seoul", completed = 1),
+        )
 
         val result = TimerEngine.settleExpired(timer, subject, 11_500) { "session-1" }
 
@@ -57,6 +62,7 @@ class TimerEngineTest {
         assertEquals(5, result.timer.targetSeconds)
         assertEquals(11_000, result.timer.runningSinceEpochMs)
         assertEquals(2, result.timer.completedFocusCount)
+        assertEquals(2, result.timer.focusCycle?.completed)
     }
 
     @Test
@@ -75,7 +81,10 @@ class TimerEngineTest {
 
     @Test
     fun `focus completion ends at idle when pomodoro flow is disabled`() {
-        val timer = runningTimer(runningSince = 1_000).copy(completedFocusCount = 1)
+        val timer = runningTimer(runningSince = 1_000).copy(
+            completedFocusCount = 1,
+            focusCycle = FocusCycle("2026-12-09", "Asia/Seoul", completed = 1),
+        )
 
         val result = TimerEngine.settleExpired(
             timer,
@@ -88,12 +97,16 @@ class TimerEngineTest {
         assertEquals(TimerStatus.IDLE, result.timer.status)
         assertEquals(TimerPhase.FOCUS, result.timer.phase)
         assertEquals(2, result.timer.completedFocusCount)
+        assertEquals(1, result.timer.focusCycle?.completed)
         assertNull(TimerEngine.settleExpired(result.timer, subject, 20_000))
     }
 
     @Test
     fun `focus completion prepares a paused break when automatic start is disabled`() {
-        val timer = runningTimer(runningSince = 1_000).copy(completedFocusCount = 1)
+        val timer = runningTimer(runningSince = 1_000).copy(
+            completedFocusCount = 1,
+            focusCycle = FocusCycle("2026-12-09", "Asia/Seoul", completed = 1),
+        )
 
         val result = TimerEngine.settleExpired(
             timer,
@@ -109,6 +122,7 @@ class TimerEngineTest {
         assertNull(result.timer.runningSinceEpochMs)
         assertEquals(11_000, result.timer.startedAtEpochMs)
         assertEquals(2, result.timer.completedFocusCount)
+        assertEquals(2, result.timer.focusCycle?.completed)
         assertNull(TimerEngine.settleExpired(result.timer, subject, 200_000))
     }
 
@@ -127,6 +141,39 @@ class TimerEngineTest {
         assertEquals(0, resumed.accumulatedMillis)
         assertEquals(20_000, resumed.runningSinceEpochMs)
         assertEquals("android", resumed.controllingDeviceId)
+    }
+
+    @Test
+    fun `legacy timers and subjects without long breaks always use a short break`() {
+        val legacy = runningTimer(runningSince = 1_000).copy(focusCycle = null)
+        val legacyResult = TimerEngine.settleExpired(legacy, subject, 11_500)!!
+
+        assertEquals(TimerPhase.SHORT_BREAK, legacyResult.timer.phase)
+        assertNull(legacyResult.timer.focusCycle)
+
+        val cycle = FocusCycle("2026-12-09", "Asia/Seoul", completed = 1)
+        val disabled = TimerEngine.settleExpired(
+            runningTimer(runningSince = 20_000).copy(focusCycle = cycle),
+            subject.copy(longBreakEnabled = false),
+            30_500,
+        )!!
+
+        assertEquals(TimerPhase.SHORT_BREAK, disabled.timer.phase)
+        assertEquals(cycle, disabled.timer.focusCycle)
+    }
+
+    @Test
+    fun `manual finish records focus without advancing its cycle`() {
+        val cycle = FocusCycle("2026-12-09", "Asia/Seoul", completed = 1)
+        val result = TimerEngine.finish(
+            runningTimer(runningSince = 1_000).copy(focusCycle = cycle),
+            subject,
+            5_000,
+            "Mac",
+        )
+
+        assertNotNull(result.session)
+        assertEquals(cycle, result.timer.focusCycle)
     }
 
     @Test
@@ -191,5 +238,6 @@ class TimerEngineTest {
         startedAtEpochMs = runningSince,
         controllingDeviceId = "mac",
         controllingDeviceName = "Mac",
+        focusCycle = FocusCycle("2026-12-09", "Asia/Seoul"),
     )
 }

@@ -12,6 +12,7 @@ import androidx.compose.ui.unit.sp
 import dev.stint.composeapp.generated.resources.Res
 import dev.stint.composeapp.generated.resources.manrope_variable
 import dev.stint.composeapp.generated.resources.noto_sans_kr_variable
+import dev.stint.shared.AppBackground
 import org.jetbrains.compose.resources.Font
 
 internal val Paper = Color(0xFFF5F0E6)
@@ -48,6 +49,13 @@ private val WorkbenchColors = lightColorScheme(
     onError = PaperRaised,
 )
 
+internal fun AppBackground.canvasColor(): Color = when (this) {
+    AppBackground.CREAM -> Paper
+    AppBackground.WHITE -> Color.White
+}
+
+private val WhiteWorkbenchColors = WorkbenchColors.copy(background = AppBackground.WHITE.canvasColor())
+
 @Composable
 private fun workbenchTypography(): Typography {
     val body = FontFamily(Font(Res.font.noto_sans_kr_variable))
@@ -68,9 +76,12 @@ private fun workbenchTypography(): Typography {
 }
 
 @Composable
-internal fun WorkbenchTheme(content: @Composable () -> Unit) {
+internal fun WorkbenchTheme(
+    background: AppBackground = AppBackground.CREAM,
+    content: @Composable () -> Unit,
+) {
     MaterialTheme(
-        colorScheme = WorkbenchColors,
+        colorScheme = if (background == AppBackground.WHITE) WhiteWorkbenchColors else WorkbenchColors,
         typography = workbenchTypography(),
         content = content,
     )

@@ -97,7 +97,12 @@ object TimerEngine {
         }
 
         val completedCount = timer.completedFocusCount + 1
-        val breakPhase = if (completedCount % subject.longBreakEvery == 0) {
+        val currentCycle = timer.focusCycle
+        val advancesCycle = subject.pomodoroEnabled && subject.longBreakEnabled && currentCycle != null
+        val focusCycle = currentCycle?.let { cycle ->
+            if (advancesCycle) cycle.copy(completed = cycle.completed + 1) else cycle
+        }
+        val breakPhase = if (advancesCycle && focusCycle != null && focusCycle.completed >= subject.longBreakEvery) {
             TimerPhase.LONG_BREAK
         } else {
             TimerPhase.SHORT_BREAK
@@ -119,7 +124,10 @@ object TimerEngine {
         )
         if (!subject.pomodoroEnabled) {
             return Settlement(
-                timer = idleFocus(timer.copy(completedFocusCount = completedCount), subject),
+                timer = idleFocus(
+                    timer.copy(completedFocusCount = completedCount, focusCycle = focusCycle),
+                    subject,
+                ),
                 session = session,
             )
         }
@@ -134,9 +142,10 @@ object TimerEngine {
                 runningSinceEpochMs = null,
                 startedAtEpochMs = deadline,
                 completedFocusCount = completedCount,
+                focusCycle = focusCycle,
             )
         } else if (nowEpochMs >= breakEnd) {
-            idleFocus(timer.copy(completedFocusCount = completedCount), subject)
+            idleFocus(timer.copy(completedFocusCount = completedCount, focusCycle = focusCycle), subject)
         } else {
             timer.copy(
                 status = TimerStatus.RUNNING,
@@ -147,6 +156,7 @@ object TimerEngine {
                 runningSinceEpochMs = deadline,
                 startedAtEpochMs = deadline,
                 completedFocusCount = completedCount,
+                focusCycle = focusCycle,
             )
         }
         return Settlement(timer = nextTimer, session = session)

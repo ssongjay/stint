@@ -11,6 +11,8 @@ import dev.stint.shared.TimerAction
 import dev.stint.shared.TimerCommand
 import dev.stint.shared.TimerPhase
 import dev.stint.shared.TimerStatus
+import java.time.LocalDate
+import java.time.ZoneId
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
@@ -181,17 +183,27 @@ class MySqlRepositoryIntegrationTest {
                 context = context("flow-settings", "mac", repository.snapshot().revision),
                 subject = original.copy(pomodoroEnabled = false, autoStartBreak = false),
                 includesFlowSettings = true,
+                includesLongBreakSetting = true,
             ),
         ).snapshot
 
         val configured = saved.subjects.first { it.id == original.id }
         assertFalse(configured.pomodoroEnabled)
         assertFalse(configured.autoStartBreak)
+        assertFalse(configured.longBreakEnabled)
+
+        val withLongBreak = repository.saveSubject(
+            SaveSubjectRequest(
+                context = context("long-break-setting", "mac", saved.revision),
+                subject = configured.copy(longBreakEnabled = true),
+                includesLongBreakSetting = true,
+            ),
+        ).snapshot
 
         val editedByOldClient = repository.saveSubject(
             SaveSubjectRequest(
-                context = context("old-client-edit", "android", saved.revision),
-                subject = configured.copy(
+                context = context("old-client-edit", "android", withLongBreak.revision),
+                subject = withLongBreak.subjects.first { it.id == original.id }.copy(
                     name = "이름만 변경",
                     pomodoroEnabled = true,
                     autoStartBreak = true,
@@ -202,6 +214,7 @@ class MySqlRepositoryIntegrationTest {
         assertEquals("이름만 변경", editedByOldClient.name)
         assertFalse(editedByOldClient.pomodoroEnabled)
         assertFalse(editedByOldClient.autoStartBreak)
+        assertTrue(editedByOldClient.longBreakEnabled)
     }
 
     @Test
@@ -214,7 +227,7 @@ class MySqlRepositoryIntegrationTest {
                 """
                 SELECT column_name FROM information_schema.columns
                 WHERE table_schema = DATABASE() AND table_name = 'subjects'
-                  AND column_name IN ('pomodoro_enabled', 'auto_start_break')
+                  AND column_name IN ('pomodoro_enabled', 'auto_start_break', 'long_break_enabled')
                 """.trimIndent(),
             ).use { statement ->
                 statement.executeQuery().use { result ->
@@ -223,10 +236,143 @@ class MySqlRepositoryIntegrationTest {
             }
         }
 
-        assertEquals(setOf("pomodoro_enabled", "auto_start_break"), columns)
+        assertEquals(setOf("pomodoro_enabled", "auto_start_break", "long_break_enabled"), columns)
         val seeded = repository.snapshot().subjects.first { it.id == "study" }
         assertTrue(seeded.pomodoroEnabled)
         assertTrue(seeded.autoStartBreak)
+        assertFalse(seeded.longBreakEnabled)
+
+        val timerColumns = database.connection().use { connection ->
+            connection.prepareStatement(
+                """
+                SELECT column_name FROM information_schema.columns
+                WHERE table_schema = DATABASE() AND table_name = 'timer_state'
+                  AND column_name IN ('focus_cycle_date', 'focus_cycle_zone', 'focus_cycle_completed')
+                """.trimIndent(),
+            ).use { statement ->
+                statement.executeQuery().use { result ->
+                    buildSet { while (result.next()) add(result.getString(1)) }
+                }
+            }
+        }
+        assertEquals(setOf("focus_cycle_date", "focus_cycle_zone", "focus_cycle_completed"), timerColumns)
+    }
+
+    @Test
+    fun `focus cycle continues only for the same subject and local day and can reset without deleting sessions`() {
+        val zone = ZoneId.of("Asia/Seoul")
+        clock.value.set(LocalDate.of(2026, 12, 9).atStartOfDay(zone).toInstant().toEpochMilli() + 12 * 60 * 60 * 1000)
+        val initial = repository.snapshot()
+        val study = initial.subjects.first { it.id == "study" }
+        val configured = repository.saveSubject(
+            SaveSubjectRequest(
+                context("configure-long-break", "mac", initial.revision),
+                study.copy(longBreakEnabled = true),
+                includesLongBreakSetting = true,
+            ),
+        ).snapshot
+
+        assertFailsWith<ValidationException> {
+            repository.execute(
+                TimerCommand(
+                    context("invalid-cycle-zone", "mac", configured.revision), TimerAction.START,
+                    subjectId = "study", focusCycleZoneId = "Not/A_Real_Zone",
+                ),
+            )
+        }
+
+        val firstStart = repository.execute(
+            TimerCommand(
+                context("cycle-first", "mac", configured.revision), TimerAction.START,
+                subjectId = "study", focusSeconds = 1, focusCycleZoneId = zone.id,
+            ),
+        ).snapshot
+        assertEquals("2026-12-09", firstStart.timer.focusCycle?.date)
+        assertEquals(0, firstStart.timer.focusCycle?.completed)
+        assertFailsWith<ValidationException> {
+            repository.execute(
+                TimerCommand(
+                    context("reset-running", "mac", firstStart.revision), TimerAction.RESET_CYCLE,
+                    subjectId = "study",
+                ),
+            )
+        }
+        clock.value.addAndGet(1_000)
+        val settled = repository.settleExpired()!!.snapshot
+        assertEquals(1, settled.timer.focusCycle?.completed)
+        assertEquals(1, settled.timer.completedFocusCount)
+        assertEquals(TimerPhase.SHORT_BREAK, settled.timer.phase)
+        val idle = repository.execute(
+            TimerCommand(context("skip-first-break", "mac", settled.revision), TimerAction.SKIP_BREAK),
+        ).snapshot
+        val continued = repository.execute(
+            TimerCommand(
+                context("continue-cycle", "mac", idle.revision), TimerAction.START,
+                subjectId = "study", focusSeconds = 1, focusCycleZoneId = zone.id,
+            ),
+        ).snapshot
+        assertEquals(1, continued.timer.focusCycle?.completed)
+        val finished = repository.execute(
+            TimerCommand(context("finish-continued", "mac", continued.revision), TimerAction.FINISH),
+        ).snapshot
+        val sessionsBeforeReset = finished.sessions.size
+        val reset = repository.execute(
+            TimerCommand(
+                context("reset-cycle", "mac", finished.revision), TimerAction.RESET_CYCLE,
+                subjectId = "study",
+            ),
+        ).snapshot
+        assertEquals(0, reset.timer.focusCycle?.completed)
+        assertEquals(1, reset.timer.completedFocusCount)
+        assertEquals(sessionsBeforeReset, reset.sessions.size)
+
+        val afterResetStart = repository.execute(
+            TimerCommand(
+                context("after-reset", "mac", reset.revision), TimerAction.START,
+                subjectId = "study", focusSeconds = 1, focusCycleZoneId = zone.id,
+            ),
+        ).snapshot
+        assertEquals(0, afterResetStart.timer.focusCycle?.completed)
+        clock.value.addAndGet(1_000)
+        val afterResetSettled = repository.settleExpired()!!.snapshot
+        assertEquals(1, afterResetSettled.timer.focusCycle?.completed)
+        assertEquals(2, afterResetSettled.timer.completedFocusCount)
+        val beforeSwitch = repository.execute(
+            TimerCommand(context("skip-after-reset", "mac", afterResetSettled.revision), TimerAction.SKIP_BREAK),
+        ).snapshot
+        val switched = repository.execute(
+            TimerCommand(
+                context("switch-subject", "mac", beforeSwitch.revision), TimerAction.START,
+                subjectId = "reading", focusCycleZoneId = zone.id,
+            ),
+        ).snapshot
+        assertEquals(0, switched.timer.focusCycle?.completed)
+        val switchedIdle = repository.execute(
+            TimerCommand(context("finish-switched", "mac", switched.revision), TimerAction.FINISH),
+        ).snapshot
+        val studyAgain = repository.execute(
+            TimerCommand(
+                context("study-after-switch", "mac", switchedIdle.revision), TimerAction.START,
+                subjectId = "study", focusSeconds = 1, focusCycleZoneId = zone.id,
+            ),
+        ).snapshot
+        assertEquals(0, studyAgain.timer.focusCycle?.completed)
+        clock.value.addAndGet(1_000)
+        val studyAgainSettled = repository.settleExpired()!!.snapshot
+        assertEquals(1, studyAgainSettled.timer.focusCycle?.completed)
+        val beforeNextDay = repository.execute(
+            TimerCommand(context("skip-before-next-day", "mac", studyAgainSettled.revision), TimerAction.SKIP_BREAK),
+        ).snapshot
+
+        clock.value.set(LocalDate.of(2026, 12, 10).atStartOfDay(zone).toInstant().toEpochMilli() + 8 * 60 * 60 * 1000)
+        val nextDay = repository.execute(
+            TimerCommand(
+                context("next-day", "mac", beforeNextDay.revision), TimerAction.START,
+                subjectId = "study", focusCycleZoneId = zone.id,
+            ),
+        ).snapshot
+        assertEquals("2026-12-10", nextDay.timer.focusCycle?.date)
+        assertEquals(0, nextDay.timer.focusCycle?.completed)
     }
 
     @Test

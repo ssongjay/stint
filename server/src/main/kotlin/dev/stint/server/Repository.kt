@@ -2,6 +2,7 @@ package dev.stint.server
 
 import dev.stint.shared.DeviceInfo
 import dev.stint.shared.DayPlan
+import dev.stint.shared.FocusCycle
 import dev.stint.shared.FocusSession
 import dev.stint.shared.HourPlan
 import dev.stint.shared.JOURNAL_TEXT_LIMIT
@@ -26,8 +27,9 @@ import dev.stint.shared.TimerState
 import dev.stint.shared.TimerStatus
 import java.sql.Connection
 import java.sql.ResultSet
-import java.time.LocalDate
 import java.time.DateTimeException
+import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeParseException
@@ -123,6 +125,16 @@ class StintRepository(
                 if (requestedSubject.archived) throw ValidationException("An archived subject cannot be started")
                 val target = command.focusSeconds ?: requestedSubject.focusSeconds
                 validateDuration(target, "focusSeconds")
+                val previousCycle = timer.focusCycle
+                val cycleZone = focusCycleZone(command.focusCycleZoneId, previousCycle?.zoneId)
+                val cycleDate = Instant.ofEpochMilli(now).atZone(cycleZone).toLocalDate().toString()
+                val retainedCompleted = previousCycle?.completed?.takeIf {
+                    timer.subjectId == requestedSubject.id &&
+                        previousCycle.date == cycleDate &&
+                        requestedSubject.pomodoroEnabled &&
+                        requestedSubject.longBreakEnabled &&
+                        it < requestedSubject.longBreakEvery
+                } ?: 0
                 timer.copy(
                     id = UUID.randomUUID().toString(),
                     subjectId = requestedSubject.id,
@@ -135,6 +147,7 @@ class StintRepository(
                     startedAtEpochMs = now,
                     controllingDeviceId = command.context.deviceId,
                     controllingDeviceName = command.context.deviceName,
+                    focusCycle = FocusCycle(cycleDate, cycleZone.id, retainedCompleted),
                 )
             }
             TimerAction.PAUSE -> TimerEngine.pause(timer, now)
@@ -170,6 +183,19 @@ class StintRepository(
                 }
                 TimerEngine.setDuration(timer, target)
             }
+            TimerAction.RESET_CYCLE -> {
+                if (timer.status != TimerStatus.IDLE) {
+                    throw ValidationException("집중이나 휴식을 마친 뒤 새 사이클을 시작해 주세요.")
+                }
+                val requestedSubjectId = command.subjectId
+                    ?: throw ValidationException("subjectId is required")
+                if (timer.subjectId != requestedSubjectId) {
+                    throw ValidationException("선택한 주제의 사이클만 초기화할 수 있어요.")
+                }
+                val cycle = timer.focusCycle
+                    ?: throw ValidationException("초기화할 사이클이 없어요.")
+                timer.copy(focusCycle = cycle.copy(completed = 0))
+            }
         }
         writeTimer(connection, next)
     }
@@ -180,14 +206,15 @@ class StintRepository(
             """
             INSERT INTO subjects(
               id, name, color_hex, focus_seconds, short_break_seconds, long_break_seconds,
-              long_break_every, archived, pomodoro_enabled, auto_start_break, created_at_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              long_break_every, archived, pomodoro_enabled, auto_start_break, long_break_enabled, created_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE
               name = VALUES(name), color_hex = VALUES(color_hex), focus_seconds = VALUES(focus_seconds),
               short_break_seconds = VALUES(short_break_seconds), long_break_seconds = VALUES(long_break_seconds),
               long_break_every = VALUES(long_break_every), archived = VALUES(archived),
               pomodoro_enabled = IF(?, VALUES(pomodoro_enabled), pomodoro_enabled),
-              auto_start_break = IF(?, VALUES(auto_start_break), auto_start_break)
+              auto_start_break = IF(?, VALUES(auto_start_break), auto_start_break),
+              long_break_enabled = IF(?, VALUES(long_break_enabled), long_break_enabled)
             """.trimIndent(),
         ).use { statement ->
             statement.setString(1, request.subject.id)
@@ -200,9 +227,11 @@ class StintRepository(
             statement.setBoolean(8, request.subject.archived)
             statement.setBoolean(9, request.subject.pomodoroEnabled)
             statement.setBoolean(10, request.subject.autoStartBreak)
-            statement.setLong(11, now)
-            statement.setBoolean(12, request.includesFlowSettings)
+            statement.setBoolean(11, request.subject.longBreakEnabled)
+            statement.setLong(12, now)
             statement.setBoolean(13, request.includesFlowSettings)
+            statement.setBoolean(14, request.includesFlowSettings)
+            statement.setBoolean(15, request.includesLongBreakSetting)
             statement.executeUpdate()
         }
     }
@@ -693,7 +722,7 @@ class StintRepository(
         statement.executeQuery(
             """
             SELECT id, name, color_hex, focus_seconds, short_break_seconds, long_break_seconds,
-                   long_break_every, archived, pomodoro_enabled, auto_start_break
+                   long_break_every, archived, pomodoro_enabled, auto_start_break, long_break_enabled
             FROM subjects ORDER BY archived, created_at_ms, id
             """.trimIndent(),
         ).use { result -> buildList { while (result.next()) add(result.subject()) } }
@@ -702,7 +731,7 @@ class StintRepository(
     private fun readSubject(connection: Connection, id: String): Subject? = connection.prepareStatement(
         """
         SELECT id, name, color_hex, focus_seconds, short_break_seconds, long_break_seconds,
-               long_break_every, archived, pomodoro_enabled, auto_start_break
+               long_break_every, archived, pomodoro_enabled, auto_start_break, long_break_enabled
         FROM subjects WHERE id = ?
         """.trimIndent(),
     ).use { statement ->
@@ -721,6 +750,7 @@ class StintRepository(
         archived = getBoolean("archived"),
         pomodoroEnabled = getBoolean("pomodoro_enabled"),
         autoStartBreak = getBoolean("auto_start_break"),
+        longBreakEnabled = getBoolean("long_break_enabled"),
     )
 
     private fun readTimer(connection: Connection, forUpdate: Boolean = false): TimerState {
@@ -741,17 +771,24 @@ class StintRepository(
                     completedFocusCount = result.getInt("completed_focus_count"),
                     controllingDeviceId = result.getString("controlling_device_id"),
                     controllingDeviceName = result.getString("controlling_device_name"),
+                    focusCycle = result.getString("focus_cycle_date")?.let { date ->
+                        val zone = result.getString("focus_cycle_zone")
+                        val completed = result.getInt("focus_cycle_completed")
+                        if (zone == null || result.wasNull()) null else FocusCycle(date, zone, completed)
+                    },
                 )
             }
         }
     }
 
     private fun writeTimer(connection: Connection, timer: TimerState) {
+        val focusCycle = timer.focusCycle
         connection.prepareStatement(
             """
             UPDATE timer_state SET timer_id=?, subject_id=?, status=?, phase=?, mode=?, target_seconds=?,
               accumulated_millis=?, running_since_ms=?, started_at_ms=?, completed_focus_count=?,
-              controlling_device_id=?, controlling_device_name=? WHERE id=1
+              controlling_device_id=?, controlling_device_name=?, focus_cycle_date=?, focus_cycle_zone=?,
+              focus_cycle_completed=? WHERE id=1
             """.trimIndent(),
         ).use { statement ->
             statement.setString(1, timer.id)
@@ -766,6 +803,10 @@ class StintRepository(
             statement.setInt(10, timer.completedFocusCount)
             statement.setString(11, timer.controllingDeviceId)
             statement.setString(12, timer.controllingDeviceName)
+            statement.setString(13, focusCycle?.date)
+            statement.setString(14, focusCycle?.zoneId)
+            if (focusCycle == null) statement.setNull(15, java.sql.Types.INTEGER)
+            else statement.setInt(15, focusCycle.completed)
             statement.executeUpdate()
         }
     }
@@ -910,6 +951,26 @@ class StintRepository(
         validateDuration(subject.shortBreakSeconds, "shortBreakSeconds")
         validateDuration(subject.longBreakSeconds, "longBreakSeconds")
         if (subject.longBreakEvery !in 1..100) throw ValidationException("longBreakEvery must be between 1 and 100")
+    }
+
+    private fun focusCycleZone(requested: String?, previous: String?): ZoneId {
+        if (requested != null) {
+            if (requested.isBlank() || requested.length > 64) {
+                throw ValidationException("시간대를 다시 확인해 주세요.")
+            }
+            return try {
+                ZoneId.of(requested)
+            } catch (_: DateTimeException) {
+                throw ValidationException("시간대를 다시 확인해 주세요.")
+            }
+        }
+        return previous?.takeIf { it.length <= 64 }?.let { zone ->
+            try {
+                ZoneId.of(zone)
+            } catch (_: DateTimeException) {
+                null
+            }
+        } ?: ZoneId.systemDefault()
     }
 
     private fun validatePlanDate(date: String) {

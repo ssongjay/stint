@@ -1,6 +1,7 @@
 package dev.stint.app
 
 import dev.stint.shared.ConnectionSettings
+import dev.stint.shared.AppBackground
 import dev.stint.shared.LocalStore
 import dev.stint.shared.Snapshot
 import dev.stint.shared.TimerClockStyle
@@ -96,6 +97,14 @@ class DesktopLocalStore internal constructor(
         preferences.flush()
     }
 
+    override fun loadBackground(): AppBackground =
+        AppBackground.fromStored(preferences.get(KEY_BACKGROUND, null))
+
+    override fun saveBackground(background: AppBackground) {
+        preferences.put(KEY_BACKGROUND, background.name)
+        preferences.flush()
+    }
+
     private fun keychainAccount(baseUrl: String): String =
         // 연결 키 자체는 Preferences나 파일 이름에 남기지 않고 macOS Keychain에서만 읽는다.
         if (baseUrl.isBlank()) "" else "connection-${baseUrl.sha256().take(24)}"
@@ -118,6 +127,7 @@ class DesktopLocalStore internal constructor(
         const val KEY_DEVICE_ID = "deviceId"
         const val KEY_DEVICE_NAME = "deviceName"
         const val KEY_CLOCK_STYLE = "clockStyle"
+        const val KEY_BACKGROUND = "background"
     }
 }
 

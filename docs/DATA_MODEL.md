@@ -7,7 +7,7 @@ server/src/main/kotlin/dev/stint/server/Database.kt다.
 |---|---|
 | subjects | 주제와 집중·휴식 설정, 보관 여부 |
 | app_state | 단일 사용자 현재 revision |
-| timer_state | 단일 활성 타이머, 누적 milliseconds, 실행 기준 시각, 현재 단계 |
+| timer_state | 단일 활성 타이머, 누적 milliseconds, 실행 기준 시각, 현재 단계와 긴 휴식 사이클 |
 | focus_sessions | 완료한 집중 기록과 회고. PK는 원본 집중 timer id |
 | processed_commands | 이미 적용한 command id |
 | devices | 기기 이름과 최근 연결 시각 |
@@ -38,6 +38,13 @@ focus 타이머가 만료되면 정확한 deadline으로 기록을 한 번 만�
 둘 다 기본값은 true이며 기존 DB에는 누락된 컬럼만 추가한다. 새 클라이언트는
 `SaveSubjectRequest.includesFlowSettings=true`로 두 설정의 저장 의도를 표시한다.
 이 필드가 없는 구버전 요청은 기존 주제를 편집해도 저장된 흐름 설정을 유지한다.
+
+주제의 `longBreakEnabled` 기본값은 false다. 새 클라이언트는
+`SaveSubjectRequest.includesLongBreakSetting=true`로 긴 휴식 옵션을 저장한다.
+사이클은 타이머의 현재 주제와 기기 시간대 기준 날짜에 연결된다. 주제나 날짜가
+바뀐 뒤 처음 시작하거나, 완료한 사이클 다음에 시작하면 사이클 횟수를 처음부터
+센다. `RESET_CYCLE`은 대기 상태에서 현재 사이클의 횟수를 초기화한다. 기존
+집중 세션과 타이머의 누적 완료 횟수는 이 카운터와 별개다.
 
 클라이언트는 같은 연결 identity에서 낮은 revision을 폐기한다. 서버 연결 변경과
 accepted snapshot 저장은 같은 mutex에서 처리해 이전 서버 응답이 새 서버 캐시를

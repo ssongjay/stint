@@ -9,6 +9,7 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
 import dev.stint.shared.ConnectionSettings
+import dev.stint.shared.AppBackground
 import dev.stint.shared.LocalStore
 import dev.stint.shared.Snapshot
 import dev.stint.shared.TimerClockStyle
@@ -109,6 +110,16 @@ class AndroidLocalStore(context: Context) : LocalStore {
         }
     }
 
+    override fun loadBackground(): AppBackground =
+        AppBackground.fromStored(preferences.getString(KEY_BACKGROUND, null))
+
+    @SuppressLint("UseKtx")
+    override fun saveBackground(background: AppBackground) {
+        check(preferences.edit().putString(KEY_BACKGROUND, background.name).commit()) {
+            "Unable to save app background"
+        }
+    }
+
     private fun encryptToken(token: String): String {
         // Android Keystore의 기기 전용 키로 암호화하므로 설정 파일에는 평문 연결 키가 남지 않는다.
         val cipher = Cipher.getInstance(TRANSFORMATION)
@@ -166,6 +177,7 @@ class AndroidLocalStore(context: Context) : LocalStore {
         const val KEY_DEVICE_ID = "deviceId"
         const val KEY_DEVICE_NAME = "deviceName"
         const val KEY_CLOCK_STYLE = "clockStyle"
+        const val KEY_BACKGROUND = "background"
         const val KEY_ALIAS = "dev.stint.app.connection-key"
         const val TRANSFORMATION = "AES/GCM/NoPadding"
     }

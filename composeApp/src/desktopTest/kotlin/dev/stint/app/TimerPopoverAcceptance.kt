@@ -6,6 +6,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import dev.stint.shared.ClientController
+import dev.stint.shared.AppBackground
 import dev.stint.shared.ClientState
 import dev.stint.shared.ConnectionSettings
 import dev.stint.shared.ConnectionStatus
@@ -63,6 +64,7 @@ private class FakePopoverController(active: Boolean) : ClientController {
     ))
     override fun finish() = update(TimerState(subjectId = subject.id))
     override fun skipBreak() = finish()
+    override fun resetFocusCycle(subjectId: String) = Unit
     override fun setTimerDuration(targetSeconds: Int, expectedRevision: Long?) = Unit
     override fun setSubjectFocusDuration(subjectId: String, targetSeconds: Int, expectedRevision: Long) = Unit
     override fun saveSubject(subject: Subject) = Unit
@@ -75,6 +77,7 @@ private class FakePopoverController(active: Boolean) : ClientController {
     override fun refresh() = Unit
     override fun dismissMessage() = Unit
     override fun setClockStyle(style: TimerClockStyle) = Unit
+    override fun setBackground(background: AppBackground) = Unit
     override fun configure(baseUrl: String, token: String) = Unit
     override fun close() = Unit
 

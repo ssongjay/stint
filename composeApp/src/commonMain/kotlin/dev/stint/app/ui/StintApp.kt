@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -30,7 +29,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -62,6 +60,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.stint.shared.AppBackground
 import dev.stint.shared.ClientController
 import dev.stint.shared.ClientState
 import dev.stint.shared.ConnectionStatus
@@ -73,7 +72,7 @@ import kotlin.time.TimeSource
 private enum class MainTab(val title: String) {
     PLAN("계획"), FOCUS("집중"), JOURNAL("기록"), RECORDS("통계"),
 }
-internal enum class SidePanel { NONE, SUBJECT, TIME, CONNECTION }
+internal enum class SidePanel { NONE, SUBJECT, TIME, SETTINGS }
 
 /**
  * Folding feature bounds in density-independent pixels, relative to the application window.
@@ -100,8 +99,8 @@ fun StintApp(
     // Compose 화면의 유일한 서버 상태 입력. 재구성은 이 StateFlow 변화에서 시작한다.
     val state by controller.state.collectAsState()
 
-    WorkbenchTheme {
-        Surface(Modifier.fillMaxSize(), color = Paper) {
+    WorkbenchTheme(background = state.background) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             if (state.connection == ConnectionStatus.SETUP || state.settings.baseUrl.isBlank()) {
                 ConnectionSetup(
                     initialUrl = state.settings.baseUrl,
@@ -175,8 +174,8 @@ private fun Workbench(
                     panelName = SidePanel.NONE.name
                 },
                 onRefresh = controller::refresh,
-                onConnection = {
-                    panelName = (if (panel == SidePanel.CONNECTION) SidePanel.NONE else SidePanel.CONNECTION).name
+                onSettings = {
+                    panelName = (if (panel == SidePanel.SETTINGS) SidePanel.NONE else SidePanel.SETTINGS).name
                     editingSubjectId = null
                 },
                 onClosePanel = closePanel.takeIf { panel != SidePanel.NONE },
@@ -184,9 +183,11 @@ private fun Workbench(
             ThinRule()
 
             when {
-                panel == SidePanel.CONNECTION -> ConnectionSettingsPanel(
+                panel == SidePanel.SETTINGS -> AppSettingsPanel(
                     state = state,
                     onSave = controller::configure,
+                    onBackground = controller::setBackground,
+                    onRefresh = controller::refresh,
                     onTestNotification = onTestNotification,
                     onClose = closePanel,
                     appSettingsContent = appSettingsContent,
@@ -287,11 +288,12 @@ private fun WorkbenchHeader(
     state: ClientState,
     onTab: (MainTab) -> Unit,
     onRefresh: () -> Unit,
-    onConnection: () -> Unit,
+    onSettings: () -> Unit,
     onClosePanel: (() -> Unit)?,
 ) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val compact = maxWidth < 600.dp
+        val showConnectionLabel = maxWidth >= 350.dp
         Row(
             modifier = Modifier.fillMaxWidth().height(if (compact) 64.dp else 72.dp).padding(horizontal = if (compact) 12.dp else 24.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -307,19 +309,24 @@ private fun WorkbenchHeader(
             MainTab.entries.forEach { item ->
                 HeaderTab(item.title, tab == item, compact) { onTab(item) }
             }
-            Spacer(Modifier.weight(1f))
-            ConnectionBadge(state.connection, state.snapshot?.timer?.controllingDeviceName, compact, onConnection)
+            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                ConnectionBadge(
+                    state.connection,
+                    state.snapshot?.timer?.controllingDeviceName,
+                    compact,
+                    showLabel = showConnectionLabel,
+                    onClick = onSettings,
+                )
+            }
             if (onClosePanel != null) {
                 ScreenCloseButton("설정 패널 닫기", onClosePanel)
             } else {
-                TextButton(
-                    onClick = onRefresh,
-                    enabled = !state.working,
-                    modifier = if (compact) Modifier.width(48.dp).semantics { contentDescription = "새로고침" } else Modifier,
-                    contentPadding = if (compact) PaddingValues(0.dp) else ButtonDefaults.TextButtonContentPadding,
-                ) {
-                    Text(if (compact) "↻" else "새로고침", style = if (compact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.labelMedium)
+                if (!compact) {
+                    TextButton(onClick = onRefresh, enabled = !state.working) {
+                        Text("새로고침", style = MaterialTheme.typography.labelMedium)
+                    }
                 }
+                AppSettingsButton(onSettings)
             }
         }
     }
@@ -345,7 +352,13 @@ private fun HeaderTab(label: String, selected: Boolean, compact: Boolean, onClic
 }
 
 @Composable
-private fun ConnectionBadge(status: ConnectionStatus, deviceName: String?, compact: Boolean, onClick: () -> Unit) {
+private fun ConnectionBadge(
+    status: ConnectionStatus,
+    deviceName: String?,
+    compact: Boolean,
+    showLabel: Boolean,
+    onClick: () -> Unit,
+) {
     val (color, label) = when (status) {
         ConnectionStatus.CONNECTED -> Forest to (deviceName?.let { "$it · 동기화됨" } ?: "동기화됨")
         ConnectionStatus.CONNECTING -> Clay to "연결 중"
@@ -358,24 +371,23 @@ private fun ConnectionBadge(status: ConnectionStatus, deviceName: String?, compa
             .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(50))
             .clickable(role = Role.Button, onClick = onClick)
+            .then(if (showLabel) Modifier else Modifier.width(48.dp).semantics { contentDescription = label })
             .padding(horizontal = if (compact) 8.dp else 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = if (showLabel) Arrangement.Start else Arrangement.Center,
     ) {
         Canvas(Modifier.size(8.dp)) { drawCircle(color) }
-        Spacer(Modifier.width(7.dp))
-        Text(
-            if (compact) when (status) {
-                ConnectionStatus.CONNECTED -> "연결"
-                ConnectionStatus.CONNECTING -> "연결 중"
-                ConnectionStatus.OFFLINE -> "오프라인"
-                ConnectionStatus.SETUP -> "설정"
-            } else label,
-            modifier = Modifier.weight(1f, fill = false),
-            color = InkMuted,
-            style = MaterialTheme.typography.labelMedium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        if (showLabel) {
+            Spacer(Modifier.width(7.dp))
+            Text(
+                if (compact && status == ConnectionStatus.CONNECTED) "연결" else label,
+                modifier = Modifier.weight(1f, fill = false),
+                color = InkMuted,
+                style = MaterialTheme.typography.labelMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
@@ -469,9 +481,11 @@ private fun ConnectionSetup(
 
 @Composable
 @Suppress("DEPRECATION")
-private fun ConnectionSettingsPanel(
+private fun AppSettingsPanel(
     state: ClientState,
     onSave: (String, String) -> Unit,
+    onBackground: (AppBackground) -> Unit,
+    onRefresh: () -> Unit,
     onClose: () -> Unit,
     onTestNotification: (suspend () -> String)?,
     appSettingsContent: (@Composable () -> Unit)?,
@@ -494,15 +508,21 @@ private fun ConnectionSettingsPanel(
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Column(Modifier.fillMaxWidth().widthIn(max = 620.dp)) {
-            SectionEyebrow(if (appSettingsContent != null) "STINT" else "연결")
-            Text(if (appSettingsContent != null) "설정" else "기기와 서버", style = MaterialTheme.typography.headlineMedium)
+            Text("설정", style = MaterialTheme.typography.headlineMedium)
+            Spacer(Modifier.height(22.dp))
+            BackgroundSettings(state.background, onBackground)
+            Spacer(Modifier.height(24.dp))
+            ThinRule()
+            Spacer(Modifier.height(18.dp))
             if (appSettingsContent != null) {
-                Spacer(Modifier.height(22.dp))
                 appSettingsContent()
-                Spacer(Modifier.height(28.dp))
+                Spacer(Modifier.height(24.dp))
                 ThinRule()
-                Spacer(Modifier.height(22.dp))
-                Text("서버 연결", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(18.dp))
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("서버 연결", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                TextButton(onClick = onRefresh, enabled = !state.working) { Text("새로고침") }
             }
             Spacer(Modifier.height(10.dp))
             Text("서버를 바꾸면 새 스냅샷을 받아와요. 진행 중인 조작은 먼저 끝내는 편이 안전해요.", color = InkMuted)

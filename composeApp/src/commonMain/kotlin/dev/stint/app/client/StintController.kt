@@ -1,6 +1,7 @@
 package dev.stint.app.client
 
 import dev.stint.shared.ApiError
+import dev.stint.shared.AppBackground
 import dev.stint.shared.ClientController
 import dev.stint.shared.ClientState
 import dev.stint.shared.ConnectionSettings
@@ -62,6 +63,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.datetime.LocalDate
+import kotlinx.datetime.TimeZone
 import kotlinx.serialization.json.Json
 import kotlin.concurrent.Volatile
 
@@ -110,6 +112,7 @@ class StintController(
     private val initialConnectionAllowed = initialSettings.isComplete() && initialValidation == null
     private val initialSnapshot = initialSettings.takeIf { initialConnectionAllowed }?.let { localStore.loadSnapshot() }
     private val initialClockStyle = runCatching { localStore.loadClockStyle() }.getOrDefault(TimerClockStyle.ORBIT)
+    private val initialBackground = runCatching { localStore.loadBackground() }.getOrDefault(AppBackground.CREAM)
     private val _state = MutableStateFlow(
         ClientState(
             settings = initialSettings,
@@ -118,6 +121,7 @@ class StintController(
             connection = if (initialConnectionAllowed) ConnectionStatus.CONNECTING else ConnectionStatus.SETUP,
             message = initialValidation,
             clockStyle = initialClockStyle,
+            background = initialBackground,
         ),
     )
     override val state: StateFlow<ClientState> = _state.asStateFlow()
@@ -194,6 +198,14 @@ class StintController(
     override fun resume() = timerMutation(TimerAction.RESUME)
     override fun finish() = timerMutation(TimerAction.FINISH)
     override fun skipBreak() = timerMutation(TimerAction.SKIP_BREAK)
+    override fun resetFocusCycle(subjectId: String) {
+        val snapshot = _state.value.snapshot ?: return
+        timerMutation(
+            TimerAction.RESET_CYCLE,
+            subjectId = subjectId,
+            guard = TimerMutationGuard(snapshot.revision, snapshot.timer.id, snapshot.timer.phase),
+        )
+    }
     override fun setTimerDuration(targetSeconds: Int, expectedRevision: Long?) {
         val snapshot = _state.value.snapshot
         if (snapshot == null) {
@@ -252,7 +264,12 @@ class StintController(
             mutate(
                 settings,
                 "/v1/subjects",
-                SaveSubjectRequest(context, subject.copy(focusSeconds = targetSeconds), includesFlowSettings = true),
+                SaveSubjectRequest(
+                    context,
+                    subject.copy(focusSeconds = targetSeconds),
+                    includesFlowSettings = true,
+                    includesLongBreakSetting = true,
+                ),
                 HttpMethod.POST,
             )
         }
@@ -262,7 +279,12 @@ class StintController(
         val snapshot = _state.value.snapshot ?: return
         val guard = TimerMutationGuard(snapshot.revision, snapshot.timer.id, snapshot.timer.phase)
         launchMutation(guard) { settings, context ->
-            mutate(settings, "/v1/subjects", SaveSubjectRequest(context, subject, includesFlowSettings = true), HttpMethod.POST)
+            mutate(
+                settings,
+                "/v1/subjects",
+                SaveSubjectRequest(context, subject, includesFlowSettings = true, includesLongBreakSetting = true),
+                HttpMethod.POST,
+            )
         }
     }
 
@@ -392,6 +414,16 @@ class StintController(
         }
     }
 
+    override fun setBackground(background: AppBackground) {
+        if (closed || background == _state.value.background) return
+        try {
+            localStore.saveBackground(background)
+            _state.update { it.copy(background = background, message = null) }
+        } catch (_: Throwable) {
+            _state.update { it.copy(message = "배경색을 이 기기에 저장하지 못했어요.") }
+        }
+    }
+
     override fun close() {
         if (closed) return
         closed = true
@@ -415,7 +447,10 @@ class StintController(
         mutate(
             settings,
             "/v1/timer/commands",
-            TimerCommand(context, action, subjectId, mode, focusSeconds, targetSeconds),
+            TimerCommand(
+                context, action, subjectId, mode, focusSeconds, targetSeconds,
+                focusCycleZoneId = if (action == TimerAction.START) TimeZone.currentSystemDefault().id else null,
+            ),
             HttpMethod.POST,
         )
     }

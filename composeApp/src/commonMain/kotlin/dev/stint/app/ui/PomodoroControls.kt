@@ -45,6 +45,18 @@ internal fun PomodoroControls(
             enabled = enabled && countdown && subject.pomodoroEnabled,
             onChecked = { onSave(subject.copy(autoStartBreak = it)) },
         )
+        FlowSwitch(
+            title = "긴 휴식 포함",
+            description = when {
+                !subject.pomodoroEnabled -> "뽀모도로 모드를 켜면 사용할 수 있어요"
+                subject.longBreakEnabled ->
+                    "${subject.longBreakEvery}번째 집중 뒤 ${formatDuration(subject.longBreakSeconds)} 쉬어요"
+                else -> "매 집중 뒤 ${formatDuration(subject.shortBreakSeconds)} 짧게 쉬어요"
+            },
+            checked = subject.longBreakEnabled,
+            enabled = enabled && countdown && subject.pomodoroEnabled,
+            onChecked = { onSave(subject.copy(longBreakEnabled = it)) },
+        )
         Spacer(Modifier.height(6.dp))
         Text(
             if (countdown) "이 주제에 저장돼요 · 집중 종료 후 적용"

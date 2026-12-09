@@ -19,6 +19,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import dev.stint.app.client.StintController
 import dev.stint.app.ui.journalSlotLabel
 import dev.stint.shared.ConnectionSettings
+import dev.stint.shared.AppBackground
 import dev.stint.shared.ConnectionStatus
 import dev.stint.shared.HourPlan
 import dev.stint.shared.JournalChange
@@ -745,6 +746,7 @@ class PlanningAcceptanceTest {
         private var settings = initial
         private var snapshot: Snapshot? = null
         private var style = TimerClockStyle.ORBIT
+        private var background = AppBackground.CREAM
 
         override fun loadSettings(): ConnectionSettings = settings
         override fun saveSettings(settings: ConnectionSettings) { this.settings = settings }
@@ -752,6 +754,8 @@ class PlanningAcceptanceTest {
         override fun saveSnapshot(snapshot: Snapshot) { this.snapshot = snapshot }
         override fun loadClockStyle(): TimerClockStyle = style
         override fun saveClockStyle(style: TimerClockStyle) { this.style = style }
+        override fun loadBackground(): AppBackground = background
+        override fun saveBackground(background: AppBackground) { this.background = background }
     }
 
     private companion object {

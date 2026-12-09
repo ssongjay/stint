@@ -114,6 +114,12 @@ internal fun SubjectEditor(
                 { longBreakMinutes = it; error = null }, { longBreakSeconds = it; error = null })
             Spacer(Modifier.height(12.dp))
             MinuteField("긴 휴식 간격", longBreakEvery, { longBreakEvery = numeric(it); error = null }, Modifier.fillMaxWidth(), suffix = "회")
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "긴 휴식 시간과 간격은 ‘긴 휴식 포함’을 켤 때 사용해요.",
+                color = InkMuted,
+                style = MaterialTheme.typography.labelSmall,
+            )
             if (error != null) {
                 Spacer(Modifier.height(14.dp))
                 Text(error.orEmpty(), color = ErrorRed, style = MaterialTheme.typography.bodyMedium)
@@ -146,6 +152,7 @@ internal fun SubjectEditor(
                                             archived = original?.archived ?: false,
                                             pomodoroEnabled = original?.pomodoroEnabled ?: true,
                                             autoStartBreak = original?.autoStartBreak ?: true,
+                                            longBreakEnabled = original?.longBreakEnabled ?: false,
                                         ),
                                     )
                                 }

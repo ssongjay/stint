@@ -14,6 +14,16 @@ data class ConnectionSettings(
 
 enum class ConnectionStatus { SETUP, CONNECTING, CONNECTED, OFFLINE }
 
+enum class AppBackground {
+    CREAM,
+    WHITE;
+
+    companion object {
+        fun fromStored(value: String?): AppBackground =
+            entries.firstOrNull { it.name == value } ?: CREAM
+    }
+}
+
 data class ClientState(
     val settings: ConnectionSettings,
     val snapshot: Snapshot? = null,
@@ -22,6 +32,7 @@ data class ClientState(
     val working: Boolean = false,
     val message: String? = null,
     val clockStyle: TimerClockStyle = TimerClockStyle.ORBIT,
+    val background: AppBackground = AppBackground.CREAM,
     val planning: PlanningState = PlanningState(),
     val journal: JournalState = JournalState(),
 )
@@ -52,6 +63,7 @@ interface ClientController {
     fun resume()
     fun finish()
     fun skipBreak()
+    fun resetFocusCycle(subjectId: String)
     fun setTimerDuration(targetSeconds: Int, expectedRevision: Long? = null)
     fun setSubjectFocusDuration(subjectId: String, targetSeconds: Int, expectedRevision: Long)
     fun saveSubject(subject: Subject)
@@ -64,6 +76,7 @@ interface ClientController {
     fun refresh()
     fun dismissMessage()
     fun setClockStyle(style: TimerClockStyle)
+    fun setBackground(background: AppBackground)
     fun close()
 }
 
@@ -75,4 +88,6 @@ interface LocalStore {
     fun saveSnapshot(snapshot: Snapshot)
     fun loadClockStyle(): TimerClockStyle
     fun saveClockStyle(style: TimerClockStyle)
+    fun loadBackground(): AppBackground
+    fun saveBackground(background: AppBackground)
 }

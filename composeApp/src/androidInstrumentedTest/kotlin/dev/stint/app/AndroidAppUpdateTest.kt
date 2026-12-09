@@ -139,14 +139,7 @@ class AndroidAppUpdateTest {
         val launched = ActivityScenario.launch(MainActivity::class.java).also { scenario = it }
         launched.moveToState(Lifecycle.State.RESUMED)
         awaitOwnActivityWindow()
-        val deadline = SystemClock.elapsedRealtime() + 15_000L
-        var badge: String? = null
-        while (badge == null && SystemClock.elapsedRealtime() < deadline) {
-            badge = ownAccessibilityTree().mapNotNull { it.text?.toString() }
-                .firstOrNull { it == "연결" || it.endsWith("동기화됨") }
-            if (badge == null) SystemClock.sleep(100)
-        }
-        clickExactOwnAppText(checkNotNull(badge) { "The Stint settings badge was unavailable" })
+        clickExactOwnAppText("설정")
         assertOwnAppText("앱 업데이트")
         assertOwnAppText("Stint ${BuildConfig.VERSION_NAME}")
         val updater = AtomicReference<AndroidAppUpdater>()

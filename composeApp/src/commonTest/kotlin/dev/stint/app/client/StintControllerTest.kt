@@ -1,9 +1,11 @@
 package dev.stint.app.client
 
 import dev.stint.shared.ApiError
+import dev.stint.shared.AppBackground
 import dev.stint.shared.ConnectionSettings
 import dev.stint.shared.ConnectionStatus
 import dev.stint.shared.DayPlan
+import dev.stint.shared.FocusCycle
 import dev.stint.shared.FocusSession
 import dev.stint.shared.HourPlan
 import dev.stint.shared.JournalChange
@@ -16,6 +18,8 @@ import dev.stint.shared.SaveHourPlanRequest
 import dev.stint.shared.SaveSubjectRequest
 import dev.stint.shared.Snapshot
 import dev.stint.shared.Subject
+import dev.stint.shared.TimerAction
+import dev.stint.shared.TimerCommand
 import dev.stint.shared.TimerState
 import dev.stint.shared.TimerStatus
 import dev.stint.shared.TimerClockStyle
@@ -43,6 +47,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.datetime.TimeZone
 import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -369,6 +374,7 @@ class StintControllerTest {
             longBreakEvery = 3,
             pomodoroEnabled = false,
             autoStartBreak = false,
+            longBreakEnabled = true,
         )
         val initial = snapshot(serverNow = 1_000L, revision = 3).copy(subjects = listOf(subject))
         val updated = initial.copy(revision = 4, subjects = listOf(subject.copy(focusSeconds = 1_800)))
@@ -400,6 +406,7 @@ class StintControllerTest {
         assertEquals(3, saved?.context?.expectedRevision)
         assertEquals(subject.copy(focusSeconds = 1_800), saved?.subject)
         assertEquals(true, saved?.includesFlowSettings)
+        assertEquals(true, saved?.includesLongBreakSetting)
         assertEquals(ConnectionStatus.CONNECTED, controller.state.value.connection)
         controller.close()
     }
@@ -466,12 +473,15 @@ class StintControllerTest {
             realtimeEnabled = false,
         )
         assertNotNull(controller.state.value.snapshot)
+        controller.setBackground(AppBackground.WHITE)
 
         store.delayLoads = true
         controller.configure("https://new.example", "new-token")
 
         withTimeout(2_000) { controller.state.first { it.settings.baseUrl == "https://new.example" } }
         assertNull(controller.state.value.snapshot)
+        assertEquals(AppBackground.WHITE, controller.state.value.background)
+        assertEquals(AppBackground.WHITE, store.loadBackground())
         controller.close()
     }
 
@@ -734,9 +744,67 @@ class StintControllerTest {
     }
 
     @Test
+    fun `background changes locally survives restart and preserves timer snapshot`() = runBlocking {
+        var networkRequests = 0
+        val currentSnapshot = snapshot(1_000L, 7, TimerStatus.RUNNING)
+        val store = FakeStore(settings(), currentSnapshot)
+        val first = StintController(
+            client = client { networkRequests += 1; jsonResponse(currentSnapshot) },
+            localStore = store,
+            clock = { 1_000L },
+            newId = { "id" },
+            realtimeEnabled = false,
+        )
+        withTimeout(2_000) { first.state.first { it.connection == ConnectionStatus.CONNECTED } }
+        val before = first.state.value.snapshot
+        val requestsBeforePreferenceChange = networkRequests
+
+        first.setBackground(AppBackground.WHITE)
+
+        assertEquals(AppBackground.WHITE, first.state.value.background)
+        assertEquals(before, first.state.value.snapshot)
+        assertEquals(requestsBeforePreferenceChange, networkRequests)
+        first.close()
+
+        val restored = StintController(
+            client = client { networkRequests += 1; jsonResponse(currentSnapshot) },
+            localStore = store,
+            clock = { 1_000L },
+            newId = { "id" },
+            realtimeEnabled = false,
+        )
+        withTimeout(2_000) { restored.state.first { it.connection == ConnectionStatus.CONNECTED } }
+        assertEquals(AppBackground.WHITE, restored.state.value.background)
+        assertEquals(before, restored.state.value.snapshot)
+        restored.close()
+    }
+
+    @Test
+    fun `background storage failure retains the prior background and reports a local error`() {
+        val store = FakeStore(
+            ConnectionSettings(deviceId = "device", deviceName = "test"),
+            null,
+        ).apply { failBackgroundSave = true }
+        val controller = StintController(
+            client = client { error("background preference must not use network") },
+            localStore = store,
+            clock = { 1_000L },
+            newId = { "id" },
+            realtimeEnabled = false,
+        )
+
+        controller.setBackground(AppBackground.WHITE)
+
+        assertEquals(AppBackground.CREAM, controller.state.value.background)
+        assertEquals(AppBackground.CREAM, store.loadBackground())
+        assertTrue(controller.state.value.message.orEmpty().contains("배경색"))
+        controller.close()
+    }
+
+    @Test
     fun `flow preference save is explicit and applies synchronized acknowledgement without changing timer`() = runBlocking {
         val initial = snapshot(serverNow = 1_000L, revision = 3, status = TimerStatus.RUNNING)
-        val changed = initial.subjects.single().copy(pomodoroEnabled = false, autoStartBreak = false)
+        val changed = initial.subjects.single().copy(pomodoroEnabled = false, autoStartBreak = false, longBreakEnabled = true)
         val updated = initial.copy(revision = 4, subjects = listOf(changed))
         var saved: SaveSubjectRequest? = null
         val store = FakeStore(settings(), initial)
@@ -762,10 +830,53 @@ class StintControllerTest {
             controller.saveSubject(changed)
             withTimeout(2_000) { controller.state.first { it.snapshot?.revision == 4L && !it.working } }
             assertEquals(true, saved?.includesFlowSettings)
+            assertEquals(true, saved?.includesLongBreakSetting)
             assertEquals(3, saved?.context?.expectedRevision)
             assertEquals(changed, controller.state.value.snapshot?.subjects?.single())
             assertEquals(initial.timer, controller.state.value.snapshot?.timer)
             assertEquals(changed, store.loadSnapshot()?.subjects?.single())
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun `cycle reset targets the chosen subject and start supplies its local time zone`() = runBlocking {
+        val initial = snapshot(serverNow = 1_000L, revision = 3).let {
+            it.copy(
+                subjects = it.subjects + Subject("reading", "읽기"),
+                timer = it.timer.copy(focusCycle = FocusCycle("2026-12-09", "Asia/Seoul", completed = 2)),
+            )
+        }
+        val reset = initial.copy(revision = 4, timer = initial.timer.copy(focusCycle = initial.timer.focusCycle?.copy(completed = 0)))
+        val started = reset.copy(revision = 5, timer = reset.timer.copy(subjectId = "reading", status = TimerStatus.RUNNING))
+        val commands = mutableListOf<TimerCommand>()
+        var commandNumber = 0
+        val controller = StintController(
+            client = client { request ->
+                if (request.url.encodedPath.endsWith("/timer/commands")) {
+                    val command = json.decodeFromString<TimerCommand>(request.body.text())
+                    commands += command
+                    jsonResponse(if (command.action == TimerAction.RESET_CYCLE) reset else started)
+                } else jsonResponse(initial)
+            },
+            localStore = FakeStore(settings(), initial),
+            clock = { 1_000L },
+            newId = { "cycle-command-${++commandNumber}" },
+            realtimeEnabled = false,
+        )
+        try {
+            withTimeout(2_000) { controller.state.first { it.connection == ConnectionStatus.CONNECTED } }
+            controller.resetFocusCycle("study")
+            withTimeout(2_000) { controller.state.first { it.snapshot?.revision == 4L && !it.working } }
+            controller.start("reading")
+            withTimeout(2_000) { controller.state.first { it.snapshot?.revision == 5L && !it.working } }
+
+            assertEquals(listOf(TimerAction.RESET_CYCLE, TimerAction.START), commands.map { it.action })
+            assertEquals(listOf("study", "reading"), commands.map { it.subjectId })
+            assertEquals(listOf(3L, 4L), commands.map { it.context.expectedRevision })
+            assertNull(commands[0].focusCycleZoneId)
+            assertEquals(TimeZone.currentSystemDefault().id, commands[1].focusCycleZoneId)
         } finally {
             controller.close()
         }
@@ -1361,7 +1472,9 @@ class StintControllerTest {
         var delayLoads = false
         var beforeSnapshotSave: ((Snapshot) -> Unit)? = null
         private var clockStyle = initialClockStyle
+        private var background = AppBackground.CREAM
         var failClockSave = false
+        var failBackgroundSave = false
         val savedRevisions = mutableListOf<Long>()
         val savedIdentityRevisions = mutableListOf<Pair<String, Long>>()
 
@@ -1387,6 +1500,11 @@ class StintControllerTest {
         override fun saveClockStyle(style: TimerClockStyle) {
             check(!failClockSave) { "injected clock style save failure" }
             clockStyle = style
+        }
+        override fun loadBackground(): AppBackground = background
+        override fun saveBackground(background: AppBackground) {
+            check(!failBackgroundSave) { "injected background save failure" }
+            this.background = background
         }
 
         private fun identity(settings: ConnectionSettings) = "${settings.baseUrl}:${settings.token}"
