@@ -1,0 +1,115 @@
+package dev.stint.app.ui
+
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.input.OffsetMapping
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import dev.stint.shared.JOURNAL_TEXT_LIMIT
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+
+private data class CheckedDraft(val text: String, val issues: List<SpellingIssue>)
+
+@Composable
+internal fun JournalSpellingField(
+    value: TextFieldValue,
+    onValueChange: (TextFieldValue) -> Unit,
+    onCorrection: (checkedText: String, issue: SpellingIssue, replacement: String) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
+    val checker = rememberKoreanSpellChecker()
+    val text = value.text
+    val composing = value.composition != null
+    var result by remember { mutableStateOf<CheckedDraft?>(null) }
+    var ignored by remember { mutableStateOf(emptySet<String>()) }
+    LaunchedEffect(text, composing, enabled, checker) {
+        if (composing || !enabled || text.none { it in '가'..'힣' }) return@LaunchedEffect
+        delay(450)
+        val local = commonKoreanSpellingIssues(text)
+        result = CheckedDraft(text, local)
+        val platform = try {
+            checker?.check(text).orEmpty()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            emptyList()
+        }
+        result = CheckedDraft(text, mergeSpellingIssues(text, local, platform))
+    }
+
+    val issues = if (composing || !enabled) emptyList() else result?.takeIf { it.text == text }
+        ?.issues.orEmpty().filter { text.substring(it.start, it.endExclusive) !in ignored }
+    val transformation = remember(text, issues) {
+        VisualTransformation { input ->
+            if (input.text != text || issues.isEmpty()) {
+                return@VisualTransformation TransformedText(input, OffsetMapping.Identity)
+            }
+            val highlighted = buildAnnotatedString {
+                append(input)
+                for (issue in issues) {
+                    if (issue.endExclusive <= input.length) {
+                        addStyle(SpanStyle(color = ErrorRed, textDecoration = TextDecoration.Underline), issue.start, issue.endExclusive)
+                    }
+                }
+            }
+            TransformedText(highlighted, OffsetMapping.Identity)
+        }
+    }
+    val selected = issues.firstOrNull { value.selection.end in it.start..it.endExclusive } ?: issues.firstOrNull()
+    Column(Modifier.fillMaxWidth()) {
+        OutlinedTextField(
+            value = value,
+            onValueChange = { if (it.text.length <= JOURNAL_TEXT_LIMIT) onValueChange(it) },
+            modifier = modifier.fillMaxWidth(),
+            label = { Text("있었던 일과 그때의 감정") },
+            placeholder = { Text("무슨 일이 있었고, 어떤 기분이었나요?") },
+            minLines = 4,
+            maxLines = 8,
+            supportingText = { Text("${text.length} / $JOURNAL_TEXT_LIMIT") },
+            visualTransformation = transformation,
+            enabled = enabled,
+        )
+        if (selected != null) {
+            val word = text.substring(selected.start, selected.endExclusive)
+            Text(
+                "맞춤법 제안 · $word",
+                style = MaterialTheme.typography.labelMedium,
+                color = InkMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                for (correction in selected.suggestions) {
+                    TextButton(onClick = { onCorrection(text, selected, correction) }) { Text(correction) }
+                }
+                TextButton(onClick = { ignored = ignored + word }) { Text("무시", color = InkMuted) }
+            }
+        }
+    }
+}

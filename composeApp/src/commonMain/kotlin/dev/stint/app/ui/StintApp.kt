@@ -65,7 +65,6 @@ import dev.stint.shared.ClientController
 import dev.stint.shared.ClientState
 import dev.stint.shared.ConnectionStatus
 import dev.stint.shared.Subject
-import dev.stint.shared.TimerStatus
 import kotlinx.coroutines.delay
 import kotlin.time.TimeSource
 
@@ -145,9 +144,10 @@ private fun Workbench(
 
     val subjects = state.snapshot?.subjects.orEmpty().filterNot { it.archived }
     val draftSubjectId = if (onSelectSubject != null) externalSelectedSubjectId else localSelectedSubjectId
-    val selectedSubjectId = state.snapshot?.let { focusSubjectChoice(it.subjects, it.timer, draftSubjectId)?.id }
+    val selectedSubjectId = state.snapshot?.let { nextFocusSubjectChoice(it.subjects, it.timer, draftSubjectId)?.id }
+    val timerSubjectId = state.snapshot?.let { focusSubjectChoice(it.subjects, it.timer, draftSubjectId)?.id }
     val recordFilterSubjectId = subjects.firstOrNull { it.id == recordSubjectId }?.id
-        ?: subjects.firstOrNull { it.id == selectedSubjectId }?.id
+        ?: subjects.firstOrNull { it.id == timerSubjectId }?.id
         ?: subjects.firstOrNull()?.id
     val selectSubject: (String) -> Unit = { id ->
         if (onSelectSubject != null) onSelectSubject(id) else localSelectedSubjectId = id
@@ -205,10 +205,7 @@ private fun Workbench(
                 )
 
                 panel == SidePanel.TIME -> {
-                    val timer = state.snapshot?.timer
-                    val timeSubject = subjects.firstOrNull {
-                        timer?.status != TimerStatus.IDLE && it.id == timer?.subjectId
-                    } ?: subjects.firstOrNull { it.id == selectedSubjectId }
+                    val timeSubject = subjects.firstOrNull { it.id == timerSubjectId }
                     TimeSettingsPanel(
                         state = state,
                         subject = timeSubject,
@@ -231,7 +228,7 @@ private fun Workbench(
                         panelName = SidePanel.SUBJECT.name
                     },
                     onEditSubject = {
-                        editingSubjectId = selectedSubjectId
+                        editingSubjectId = timerSubjectId
                         panelName = SidePanel.SUBJECT.name
                     },
                     onTimeSettings = { panelName = SidePanel.TIME.name },
@@ -621,7 +618,7 @@ internal fun SubjectRail(
                     .clip(RoundedCornerShape(50))
                     .background(if (selected) Ink else Color.Transparent)
                     .border(1.dp, if (selected) Ink else Rule, RoundedCornerShape(50))
-                    .clickable { onSelect(subject.id) }
+                    .selectable(selected, role = Role.RadioButton, onClick = { onSelect(subject.id) })
                     .heightIn(min = 48.dp)
                     .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,

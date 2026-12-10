@@ -21,7 +21,6 @@ import dev.stint.app.client.StintController
 import dev.stint.app.ui.LocalWindowBackAction
 import dev.stint.app.ui.StintApp
 import dev.stint.app.ui.WindowBackAction
-import dev.stint.shared.TimerStatus
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.HttpTimeout
@@ -59,9 +58,7 @@ private fun stintApplication() = application {
     var windowVisible by remember { mutableStateOf(true) }
     var timerPopoverAnchor by remember { mutableStateOf<Point?>(null) }
     var selectedSubjectId by rememberSaveable { mutableStateOf<String?>(null) }
-    val selectSubject: (String) -> Unit = { id ->
-        if (controller.state.value.snapshot?.timer?.status == TimerStatus.IDLE) selectedSubjectId = id
-    }
+    val selectSubject: (String) -> Unit = { id -> selectedSubjectId = id }
     val windowState = rememberWindowState(size = DpSize(1100.dp, 780.dp))
     val menuBarAvailable = DesktopMenuBar(
         controller = controller,

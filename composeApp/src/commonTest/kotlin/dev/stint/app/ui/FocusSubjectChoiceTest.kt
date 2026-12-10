@@ -25,8 +25,10 @@ class FocusSubjectChoiceTest {
     fun runningAndPausedTimersKeepTheirSubjectIncludingWaitingBreaks() {
         listOf(TimerStatus.RUNNING, TimerStatus.PAUSED).forEach { status ->
             listOf(TimerPhase.FOCUS, TimerPhase.SHORT_BREAK, TimerPhase.LONG_BREAK).forEach { phase ->
-                assertEquals(first, focusSubjectChoice(subjects,
-                    TimerState(subjectId = first.id, status = status, phase = phase), selected.id))
+                val timer = TimerState(subjectId = first.id, status = status, phase = phase)
+                assertEquals(first, focusSubjectChoice(subjects, timer, selected.id))
+                assertEquals(selected, nextFocusSubjectChoice(subjects, timer, selected.id))
+                assertEquals(selected, focusSubjectChoice(subjects, timer.copy(status = TimerStatus.IDLE), selected.id))
             }
         }
     }

@@ -26,7 +26,6 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -51,12 +50,13 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import dev.stint.shared.ClientController
 import dev.stint.shared.ClientState
 import dev.stint.shared.ConnectionStatus
 import dev.stint.shared.JOURNAL_SLOT_MINUTES
-import dev.stint.shared.JOURNAL_TEXT_LIMIT
 import dev.stint.shared.JournalChange
 import dev.stint.shared.JournalDay
 import dev.stint.shared.Observation
@@ -436,7 +436,10 @@ private fun ObservationEditorDialog(
     onDelete: (String) -> Unit,
     onClose: () -> Unit,
 ) {
-    var text by rememberSaveable(state.id) { mutableStateOf(state.originalText) }
+    var draft by rememberSaveable(state.id, stateSaver = TextFieldValue.Saver) {
+        mutableStateOf(TextFieldValue(state.originalText, selection = TextRange(state.originalText.length)))
+    }
+    val text = draft.text
     var minute by rememberSaveable(state.id) { mutableStateOf(state.originalMinute) }
     var submitted by remember(state.id) { mutableStateOf<JournalChange?>(null) }
     var showDiscard by remember(state.id) { mutableStateOf(false) }
@@ -498,15 +501,13 @@ private fun ObservationEditorDialog(
                     TimeSlotPicker(minute) { minute = it }
                 }
                 Spacer(Modifier.height(14.dp))
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { if (it.length <= JOURNAL_TEXT_LIMIT) text = it },
-                    modifier = Modifier.fillMaxWidth().focusRequester(focusRequester),
-                    label = { Text("있었던 일과 그때의 감정") },
-                    placeholder = { Text("무슨 일이 있었고, 어떤 기분이었나요?") },
-                    minLines = 4,
-                    maxLines = 8,
-                    supportingText = { Text("${text.length} / $JOURNAL_TEXT_LIMIT") },
+                JournalSpellingField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    onCorrection = { checked, issue, replacement ->
+                        if (!saving) applySpellingSuggestion(draft, checked, issue, replacement)?.let { draft = it }
+                    },
+                    modifier = Modifier.focusRequester(focusRequester),
                     enabled = !saving,
                 )
                 if (error != null) {

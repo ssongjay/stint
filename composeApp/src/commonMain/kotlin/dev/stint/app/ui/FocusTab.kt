@@ -78,8 +78,7 @@ internal fun FocusTab(
     val snapshot = state.snapshot
     val subjects = snapshot?.subjects.orEmpty().filterNot { it.archived }
     val timer = snapshot?.timer ?: TimerState()
-    val activeSubject = subjects.firstOrNull { timer.status != TimerStatus.IDLE && it.id == timer.subjectId }
-        ?: subjects.firstOrNull { it.id == selectedSubjectId }
+    val activeSubject = focusSubjectChoice(subjects, timer, selectedSubjectId)
     var selectedModeName by rememberSaveable { mutableStateOf(TimerMode.COUNTDOWN.name) }
     val selectedMode = TimerMode.entries.firstOrNull { it.name == selectedModeName } ?: TimerMode.COUNTDOWN
     var dialAdjusting by remember { mutableStateOf(false) }
@@ -103,9 +102,9 @@ internal fun FocusTab(
                 .padding(horizontal = if (wide) 34.dp else 20.dp,
                     vertical = if (foldPosture.isBook) 12.dp else if (wide) 24.dp else 20.dp),
         ) {
-            SectionEyebrow("작업대")
+            SectionEyebrow(if (timer.status == TimerStatus.IDLE) "작업대" else "다음 집중 주제")
             Spacer(Modifier.height(8.dp))
-            SubjectRail(subjects, activeSubject?.id, onSelectSubject, onAddSubject)
+            SubjectRail(subjects, selectedSubjectId, onSelectSubject, onAddSubject)
             Spacer(Modifier.height(if (foldPosture.isBook) 12.dp else if (wide) 28.dp else 18.dp))
             TimerWorkbench(
                 timer = timer,
@@ -181,6 +180,7 @@ internal fun FocusTab(
                 nowEpochMs = nowEpochMs,
                 subjects = subjects,
                 activeSubject = activeSubject,
+                selectedSubjectId = selectedSubjectId,
                 selectedMode = selectedMode,
                 onMode = { selectedModeName = it.name },
                 onSelectSubject = onSelectSubject,
@@ -247,6 +247,7 @@ private fun TabletopFocus(
     nowEpochMs: Long,
     subjects: List<Subject>,
     activeSubject: Subject?,
+    selectedSubjectId: String?,
     selectedMode: TimerMode,
     onMode: (TimerMode) -> Unit,
     onSelectSubject: (String) -> Unit,
@@ -308,11 +309,13 @@ private fun TabletopFocus(
                     .padding(horizontal = 28.dp, vertical = 18.dp),
             ) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.weight(1f)) { SectionEyebrow("손이 닿는 곳") }
+                    Box(Modifier.weight(1f)) {
+                        SectionEyebrow(if (timer.status == TimerStatus.IDLE) "손이 닿는 곳" else "다음 집중 주제")
+                    }
                     ClockStylePicker(state.clockStyle, controller::setClockStyle)
                 }
                 Spacer(Modifier.height(8.dp))
-                SubjectRail(subjects, activeSubject?.id, onSelectSubject, onAddSubject)
+                SubjectRail(subjects, selectedSubjectId, onSelectSubject, onAddSubject)
                 if (timer.status == TimerStatus.IDLE && timer.phase == TimerPhase.FOCUS) {
                     Spacer(Modifier.height(8.dp))
                     ModeSwitch(selectedMode, onMode)

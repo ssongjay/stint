@@ -15,6 +15,9 @@ val packagingJdkHome = providers.gradleProperty("stint.packagingJdk")
 val macNotificationLibrary = layout.buildDirectory.file(
     "generated/appResources/macos/libStintCompletionNotifications.dylib",
 )
+val macKoreanSpellCheckerLibrary = layout.buildDirectory.file(
+    "generated/appResources/macos/libStintKoreanSpellChecker.dylib",
+)
 val compileMacCompletionNotifications by tasks.registering(Exec::class) {
     val source = layout.projectDirectory.file(
         "src/desktopMain/native/StintCompletionNotifications.m",
@@ -29,6 +32,27 @@ val compileMacCompletionNotifications by tasks.registering(Exec::class) {
             "/usr/bin/xcrun", "clang", "-fobjc-arc", "-dynamiclib",
             "-framework", "Foundation",
             "-framework", "UserNotifications",
+            "-framework", "AppKit",
+            "-I", jdk.resolve("include").absolutePath,
+            "-I", jdk.resolve("include/darwin").absolutePath,
+            source.asFile.absolutePath,
+            "-o", output.absolutePath,
+        )
+    }
+}
+val compileMacKoreanSpellChecker by tasks.registering(Exec::class) {
+    val source = layout.projectDirectory.file(
+        "src/desktopMain/native/StintKoreanSpellChecker.m",
+    )
+    inputs.file(source)
+    inputs.file(packagingJdkHome.map { file(it).resolve("include/jni.h") })
+    outputs.file(macKoreanSpellCheckerLibrary)
+    doFirst {
+        val jdk = file(packagingJdkHome.get())
+        val output = macKoreanSpellCheckerLibrary.get().asFile.apply { parentFile.mkdirs() }
+        commandLine(
+            "/usr/bin/xcrun", "clang", "-fobjc-arc", "-dynamiclib",
+            "-framework", "Foundation",
             "-framework", "AppKit",
             "-I", jdk.resolve("include").absolutePath,
             "-I", jdk.resolve("include/darwin").absolutePath,
@@ -100,8 +124,8 @@ android {
         applicationId = "dev.stint.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 21
-        versionName = "1.15.1"
+        versionCode = 22
+        versionName = "1.15.2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     sourceSets.getByName("debug") {
@@ -126,7 +150,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Dmg)
             packageName = "Stint"
-            packageVersion = "1.14.1"
+            packageVersion = "1.14.2"
             appResourcesRootDir.set(layout.buildDirectory.dir("generated/appResources"))
             modules("java.net.http", "jdk.crypto.ec")
             macOS {
@@ -138,10 +162,18 @@ compose.desktop {
 }
 
 tasks.matching { it.name == "prepareAppResources" }.configureEach {
-    dependsOn(compileMacCompletionNotifications)
+    dependsOn(compileMacCompletionNotifications, compileMacKoreanSpellChecker)
 }
 tasks.matching { it.name == "createDistributable" || it.name == "packageDmg" }.configureEach {
     inputs.file(macNotificationLibrary).withPropertyName("stintMacNotificationLibrary")
+    inputs.file(macKoreanSpellCheckerLibrary).withPropertyName("stintMacKoreanSpellCheckerLibrary")
+}
+
+tasks.named<Test>("desktopTest") {
+    if (providers.systemProperty("os.name").get().startsWith("Mac")) {
+        dependsOn(compileMacKoreanSpellChecker)
+        systemProperty("stint.spellchecker.library", macKoreanSpellCheckerLibrary.get().asFile.absolutePath)
+    }
 }
 
 // A changed JDK must rebuild the bundled runtime, even when application code is unchanged.
