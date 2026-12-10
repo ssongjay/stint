@@ -28,13 +28,21 @@ private val CommonKoreanTypos = mapOf(
     "햇습니다" to "했습니다",
     "햇는데" to "했는데",
     "햇고" to "했고",
+    "햇어" to "했어",
+    "햇다가" to "했다가",
+    "햇으면" to "했으면",
     "됬다" to "됐다",
     "됬어요" to "됐어요",
     "됬습니다" to "됐습니다",
     "됬는데" to "됐는데",
     "됬고" to "됐고",
     "안됬다" to "안됐다",
+    "안됬어요" to "안 됐어요",
     "잘됬다" to "잘됐다",
+    "되요" to "돼요",
+    "되서" to "돼서",
+    "안되요" to "안 돼요",
+    "않되요" to "안 돼요",
     "어떻해" to "어떡해",
     "어떻하지" to "어떡하지",
     "몇일" to "며칠",
@@ -54,6 +62,17 @@ internal fun commonKoreanSpellingIssues(text: String): List<SpellingIssue> =
             SpellingIssue(match.range.first, match.range.last + 1, listOf(replacement))
         }
     }.toList()
+
+/** Hide the unfinished word from system spell checkers without shifting visible offsets. */
+internal fun committedSpellingInput(value: TextFieldValue): String {
+    val text = value.text
+    val composition = value.composition?.takeUnless { it.collapsed } ?: return text
+    var start = composition.min
+    var end = composition.max
+    while (start > 0 && text[start - 1].isLetterOrDigit()) start--
+    while (end < text.length && text[end].isLetterOrDigit()) end++
+    return text.replaceRange(start, end, " ".repeat(end - start))
+}
 
 internal fun mergeSpellingIssues(
     text: String,
@@ -85,10 +104,29 @@ internal fun applySpellingSuggestion(
     issue: SpellingIssue,
     replacement: String,
 ): TextFieldValue? {
-    if (value.composition != null || value.text != checkedText || !issue.fits(checkedText) ||
+    if (value.text != checkedText || !issue.fits(checkedText) ||
         replacement !in issue.suggestions
     ) return null
     val corrected = checkedText.replaceRange(issue.start, issue.endExclusive, replacement)
     if (corrected.length > JOURNAL_TEXT_LIMIT) return null
-    return TextFieldValue(corrected, selection = TextRange(issue.start + replacement.length))
+    val caret = TextRange(issue.start + replacement.length)
+    val composition = value.composition?.takeUnless { it.collapsed }
+        ?: return TextFieldValue(corrected, selection = caret)
+    if (issue.start <= composition.min && issue.endExclusive >= composition.max) {
+        // An explicit correction of the composing word commits the new spelling.
+        return TextFieldValue(corrected, selection = caret)
+    }
+    if (issue.start < composition.max && composition.min < issue.endExclusive) return null
+
+    val delta = replacement.length - (issue.endExclusive - issue.start)
+    fun shift(offset: Int): Int = when {
+        offset >= issue.endExclusive -> offset + delta
+        offset > issue.start -> caret.end
+        else -> offset
+    }
+    return TextFieldValue(
+        corrected,
+        selection = TextRange(shift(value.selection.start), shift(value.selection.end)),
+        composition = TextRange(shift(composition.start), shift(composition.end)),
+    )
 }

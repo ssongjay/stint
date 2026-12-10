@@ -43,11 +43,34 @@ class KoreanSpellCheckerTest {
     }
 
     @Test
-    fun `stale or composing drafts and oversized suggestions are left alone`() {
+    fun `stale and oversized suggestions are left alone`() {
         val issue = SpellingIssue(0, 2, listOf("했다", "하였다"))
         assertNull(applySpellingSuggestion(TextFieldValue("했다"), "햇다", issue, "했다"))
-        assertNull(applySpellingSuggestion(TextFieldValue("햇다", composition = TextRange(0, 1)), "햇다", issue, "했다"))
         val full = "햇다" + "x".repeat(JOURNAL_TEXT_LIMIT - 2)
         assertNull(applySpellingSuggestion(TextFieldValue(full), full, issue, "하였다"))
+    }
+
+    @Test
+    fun `system checker sees committed words in the same UTF-16 positions`() {
+        val value = TextFieldValue("🙂 몇일 햇다 다짐", composition = TextRange(8, 7))
+        assertEquals("🙂 몇일    다짐", committedSpellingInput(value))
+        assertEquals(listOf("며칠", "했다"), commonKoreanSpellingIssues(value.text).map { it.suggestions.single() })
+    }
+
+    @Test
+    fun `explicit correction can finish the whole composing word`() {
+        val value = TextFieldValue("햇다", selection = TextRange(2), composition = TextRange(1, 2))
+        val issue = commonKoreanSpellingIssues(value.text).single()
+        assertEquals(TextFieldValue("했다", selection = TextRange(2)), applySpellingSuggestion(value, value.text, issue, "했다"))
+        val overlapping = TextFieldValue("햇다가", composition = TextRange(1, 3))
+        assertNull(applySpellingSuggestion(overlapping, overlapping.text, issue, "했다"))
+    }
+
+    @Test
+    fun `correcting an earlier word preserves the current composition and caret`() {
+        val value = TextFieldValue("안되요 지금", selection = TextRange(6), composition = TextRange(5, 6))
+        val issue = commonKoreanSpellingIssues(value.text).single()
+        val corrected = applySpellingSuggestion(value, value.text, issue, "안 돼요")
+        assertEquals(TextFieldValue("안 돼요 지금", selection = TextRange(7), composition = TextRange(6, 7)), corrected)
     }
 }

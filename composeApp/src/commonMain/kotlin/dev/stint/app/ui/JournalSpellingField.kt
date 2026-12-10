@@ -30,7 +30,11 @@ import dev.stint.shared.JOURNAL_TEXT_LIMIT
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 
-private data class CheckedDraft(val text: String, val issues: List<SpellingIssue>)
+private data class CheckedDraft(
+    val text: String,
+    val committedText: String,
+    val issues: List<SpellingIssue>,
+)
 
 @Composable
 internal fun JournalSpellingField(
@@ -42,25 +46,29 @@ internal fun JournalSpellingField(
 ) {
     val checker = rememberKoreanSpellChecker()
     val text = value.text
-    val composing = value.composition != null
+    val committedText = remember(text, value.composition) { committedSpellingInput(value) }
     var result by remember { mutableStateOf<CheckedDraft?>(null) }
     var ignored by remember { mutableStateOf(emptySet<String>()) }
-    LaunchedEffect(text, composing, enabled, checker) {
-        if (composing || !enabled || text.none { it in '가'..'힣' }) return@LaunchedEffect
+    LaunchedEffect(text, committedText, enabled, checker) {
+        if (!enabled || text.none { it in '가'..'힣' }) return@LaunchedEffect
         delay(450)
         val local = commonKoreanSpellingIssues(text)
-        result = CheckedDraft(text, local)
+        result = CheckedDraft(text, committedText, local)
+        if (checker == null || committedText.none { it in '가'..'힣' }) return@LaunchedEffect
         val platform = try {
-            checker?.check(text).orEmpty()
+            checker.check(committedText)
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
             emptyList()
         }
-        result = CheckedDraft(text, mergeSpellingIssues(text, local, platform))
+        val committedIssues = platform.filter {
+            text.regionMatches(it.start, committedText, it.start, it.endExclusive - it.start)
+        }
+        result = CheckedDraft(text, committedText, mergeSpellingIssues(text, local, committedIssues))
     }
 
-    val issues = if (composing || !enabled) emptyList() else result?.takeIf { it.text == text }
+    val issues = if (!enabled) emptyList() else result?.takeIf { it.text == text && it.committedText == committedText }
         ?.issues.orEmpty().filter { text.substring(it.start, it.endExclusive) !in ignored }
     val transformation = remember(text, issues) {
         VisualTransformation { input ->
@@ -88,7 +96,12 @@ internal fun JournalSpellingField(
             placeholder = { Text("무슨 일이 있었고, 어떤 기분이었나요?") },
             minLines = 4,
             maxLines = 8,
-            supportingText = { Text("${text.length} / $JOURNAL_TEXT_LIMIT") },
+            supportingText = {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(if (checker == null) "기본 맞춤법 검사" else "맞춤법 검사")
+                    Text("${text.length} / $JOURNAL_TEXT_LIMIT")
+                }
+            },
             visualTransformation = transformation,
             enabled = enabled,
         )
