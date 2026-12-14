@@ -89,29 +89,21 @@ class PlanningAcceptanceTest {
         val day = awaitLoadedDay(controller)
         val blankHour = firstBlankHour(day.hours.map(HourPlan::hour).toSet())
 
-        assertOwnText("기본 사이클")
         assertHourButton(blankHour, "빈 시간")
         writePrivateWindowScreenshot(launched, "planning-day")
 
         openBlankHour(blankHour)
         assertOwnAnyText("시간 제목 입력", "시간 제목")
-        assertOwnText("공부 15분 · 휴식 5분")
-        assertOwnText("공부 25분 · 휴식 5분")
-        clickExact("공부 15분 · 휴식 5분")
-        assertOwnText("한 시간 계획, ${clock(blankHour, 0)}–${clock(blankHour + 1, 0)}, 빈 시간")
-
-        clickExact("공부 15분")
-        assertOwnText("한 시간 계획, ${clock(blankHour, 0)}–${clock(blankHour, 15)}, 15분")
-        setEditableValue(description = null, hint = "시간", existingText = "15", value = "12")
-        writePrivateWindowScreenshot(launched, "planning-phase")
-        clickExact("적용")
-        assertOwnText("공부 12분")
-        assertOwnText("휴식 8분")
+        val hourRange = "${clock(blankHour, 0)}–${clock(blankHour + 1, 0)}"
+        assertOwnText("12시간 계획, $hourRange, 빈 시간")
+        setTitle("한 시간 계획")
+        assertOwnText("12시간 계획, $hourRange, 한 시간 계획")
+        assertFalse(ownAccessibilityTree().any { it.text?.toString() == "사이클 유형" })
         writePrivateWindowScreenshot(launched, "planning-hour")
     }
 
     @Test
-    fun systemBackReturnsOneLevelAndCloseProtectsAnEditedPlan() {
+    fun systemBackAndCloseProtectAnEditedPlan() {
         val launched = launchConnectedProductionActivity()
         val controller = viewModel(launched).controller
 
@@ -119,14 +111,9 @@ class PlanningAcceptanceTest {
         val day = awaitLoadedDay(controller)
         val hour = firstBlankHour(day.hours.map(HourPlan::hour).toSet())
         openBlankHour(hour)
-        clickExact("공부 15분 · 휴식 5분")
-        clickExact("공부 15분")
-        assertOwnText("구간 편집 닫기")
-
-        launched.onActivity { it.onBackPressedDispatcher.onBackPressed() }
         assertOwnText("계획 편집 닫기")
         setTitle("저장하지 않은 계획")
-        clickExact("계획 편집 닫기")
+        launched.onActivity { it.onBackPressedDispatcher.onBackPressed() }
         assertOwnText("저장하지 않은 변경이 있어요.")
         clickExact("계속 편집")
         assertOwnText("저장하지 않은 계획")
@@ -260,12 +247,10 @@ class PlanningAcceptanceTest {
             openBlankHour(selectedHour)
 
             setTitle(UI_TITLE)
-            clickExact("공부 25분 · 휴식 5분")
             clickExact("저장")
             val savedDay = awaitPlan(controller, selectedDate, "UI hour save") { day ->
                 day.revision > initialDay.revision && day.hours.any { plan ->
-                    plan.hour == selectedHour && plan.title == UI_TITLE &&
-                        plan.cycle == PlanCycle.TWENTY_FIVE_FIVE
+                    plan.hour == selectedHour && plan.title == UI_TITLE
                 }
             }
             clickExact("계획 편집 닫기")
@@ -286,10 +271,11 @@ class PlanningAcceptanceTest {
             assertTrue("External device must observe the UI save before replacing it",
                 externalDay.revision >= savedDay.revision)
 
+            val externalPlan = HourPlan(selectedHour, EXTERNAL_TITLE, PlanCycle.TWENTY_FIVE_FIVE, listOf(23, 27))
             externalController.saveHourPlan(
                 selectedDate,
                 selectedHour,
-                HourPlan(selectedHour, EXTERNAL_TITLE, PlanCycle.TWENTY_FIVE_FIVE),
+                externalPlan,
                 externalDay.revision,
             )
             val externallySaved = awaitPlan(externalController, selectedDate, "external device hour save") { day ->
@@ -312,6 +298,13 @@ class PlanningAcceptanceTest {
             awaitOwnActivityWindow(launched)
             assertHourButton(selectedHour, EXTERNAL_TITLE)
             writePrivateWindowScreenshot(launched, "planning-external-revision")
+
+            clickExact(hourDescription(selectedHour, EXTERNAL_TITLE))
+            setTitle(UI_TITLE)
+            clickExact("저장")
+            awaitPlan(externalController, selectedDate, "legacy payload preserved on title edit") { day ->
+                externalPlan.copy(title = UI_TITLE) in day.hours
+            }
         } finally {
             external?.close()
             date?.let { selectedDate ->

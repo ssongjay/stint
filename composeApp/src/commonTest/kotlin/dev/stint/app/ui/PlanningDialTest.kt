@@ -45,25 +45,4 @@ class PlanningDialTest {
         assertNull(planningDialSegmentAt(point(.25f, radius = 40f), size, segments))
         assertNull(planningDialSegmentAt(point(.25f, radius = 150f), size, segments))
     }
-
-    @Test
-    fun `minute cycle boundaries select the intended focus and rest arc`() {
-        val segments = listOf(
-            PlanningDialSegment(0f, 15f / 60f, Color.Black),
-            PlanningDialSegment(15f / 60f, 20f / 60f, Color.White),
-            PlanningDialSegment(20f / 60f, 35f / 60f, Color.Black),
-            PlanningDialSegment(35f / 60f, 40f / 60f, Color.White),
-            PlanningDialSegment(40f / 60f, 55f / 60f, Color.Black),
-            PlanningDialSegment(55f / 60f, 1f, Color.White),
-        )
-        val size = Size(400f, 400f)
-        fun point(minute: Float): Offset {
-            val angle = minute / 60f * 2f * PI.toFloat() - PI.toFloat() / 2f
-            return Offset(200f + cos(angle) * 135f, 200f + sin(angle) * 135f)
-        }
-
-        assertEquals(0, planningDialSegmentAt(point(7f), size, segments))
-        assertEquals(1, planningDialSegmentAt(point(17f), size, segments))
-        assertEquals(5, planningDialSegmentAt(point(58f), size, segments))
-    }
 }

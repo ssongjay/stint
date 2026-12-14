@@ -91,7 +91,6 @@ private fun normalizePlanningTurn(turn: Float): Float = ((turn % 1f) + 1f) % 1f
 @Composable
 internal fun PlanningDial(
     segments: List<PlanningDialSegment>,
-    isMinuteDial: Boolean,
     centerCaption: String,
     centerTime: String,
     centerTitle: String,
@@ -99,6 +98,7 @@ internal fun PlanningDial(
     selectedIndex: Int?,
     onHighlight: (Int?) -> Unit,
     onSelect: (Int) -> Unit,
+    enabled: Boolean,
     modifier: Modifier = Modifier,
     startHour: Int = 0,
 ) {
@@ -123,11 +123,11 @@ internal fun PlanningDial(
         val textMeasurer = rememberTextMeasurer()
         val tickStyle = TextStyle(
             color = InkMuted,
-            fontSize = if (isMinuteDial) 11.sp else 12.sp,
+            fontSize = 12.sp,
             fontWeight = FontWeight.Medium,
         )
         val semanticDescription = buildString {
-            append(if (isMinuteDial) "한 시간 계획" else "12시간 계획")
+            append("12시간 계획")
             append(", ")
             append(centerTime)
             if (centerTitle.isNotBlank()) {
@@ -143,7 +143,8 @@ internal fun PlanningDial(
                 Modifier
                     .fillMaxSize()
                     .semantics { contentDescription = semanticDescription }
-                    .pointerInput(segments) {
+                    .pointerInput(segments, enabled) {
+                        if (!enabled) return@pointerInput
                         val touchSlop = viewConfiguration.touchSlop
                         awaitPointerEventScope {
                             while (true) {
@@ -197,7 +198,7 @@ internal fun PlanningDial(
                 val outerRadius = base * .395f
                 val ringWidth = base * .115f
                 val liftDistance = 7.dp.toPx()
-                val gapDegrees = if (isMinuteDial) 1.6f else 2.1f
+                val gapDegrees = 2.1f
 
                 val drawSegment: (Int, PlanningDialSegment) -> Unit = drawSegment@{ index, segment ->
                     val sweep = positivePlanningSweep(segment.from, segment.to) * 360f
@@ -265,13 +266,11 @@ internal fun PlanningDial(
                 }
 
                 val outerTick = outerRadius + 4.dp.toPx()
-                val tickCount = if (isMinuteDial) 60 else 12
-                repeat(tickCount) { index ->
-                    val major = if (isMinuteDial) index % 5 == 0 else true
-                    val angle = -PI / 2.0 + index * 2.0 * PI / tickCount
-                    val inside = outerTick - if (major) 5.dp.toPx() else 2.dp.toPx()
+                val inside = outerTick - 5.dp.toPx()
+                repeat(12) { index ->
+                    val angle = -PI / 2.0 + index * 2.0 * PI / 12
                     drawLine(
-                        color = if (major) InkMuted.copy(alpha = .7f) else Rule,
+                        color = InkMuted.copy(alpha = .7f),
                         start = Offset(
                             center.x + cos(angle).toFloat() * outerTick,
                             center.y + sin(angle).toFloat() * outerTick,
@@ -280,22 +279,17 @@ internal fun PlanningDial(
                             center.x + cos(angle).toFloat() * inside,
                             center.y + sin(angle).toFloat() * inside,
                         ),
-                        strokeWidth = if (major) 1.2.dp.toPx() else .7.dp.toPx(),
+                        strokeWidth = 1.2.dp.toPx(),
                     )
                 }
 
-                val labels = if (isMinuteDial) {
-                    listOf(0 to "00", 15 to "15", 30 to "30", 45 to "45")
-                } else {
-                    (0 until 12).map { it to ((startHour + it) % 24).toString().padStart(2, '0') }
-                }
                 val labelRadius = minOf(
-                    outerTick + if (isMinuteDial) 12.dp.toPx() else 15.dp.toPx(),
+                    outerTick + 15.dp.toPx(),
                     base / 2f - 7.dp.toPx(),
                 )
-                labels.forEach { (index, label) ->
-                    val fraction = if (isMinuteDial) index / 60f else index / 12f
-                    val angle = -PI / 2.0 + fraction * 2.0 * PI
+                repeat(12) { index ->
+                    val label = ((startHour + index) % 24).toString().padStart(2, '0')
+                    val angle = -PI / 2.0 + index * 2.0 * PI / 12
                     val measured = textMeasurer.measure(AnnotatedString(label), tickStyle)
                     drawText(
                         measured,
