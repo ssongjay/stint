@@ -32,7 +32,7 @@ internal fun formatDuration(totalSeconds: Int): String {
 }
 
 @OptIn(kotlin.time.ExperimentalTime::class)
-private fun localDateTime(epochMs: Long) =
+internal fun localDateTime(epochMs: Long) =
     Instant.fromEpochMilliseconds(epochMs).toLocalDateTime(TimeZone.currentSystemDefault())
 
 internal fun localDate(epochMs: Long): LocalDate = localDateTime(epochMs).date

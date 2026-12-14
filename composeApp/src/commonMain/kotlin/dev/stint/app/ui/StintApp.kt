@@ -128,6 +128,7 @@ private fun Workbench(
 ) {
     // 탭·열린 패널·주제 선택은 화면 탐색 상태이며 서버 도메인 상태와 분리해 둔다.
     var tabName by rememberSaveable { mutableStateOf(MainTab.FOCUS.name) }
+    var tabVisit by remember { mutableIntStateOf(0) }
     var panelName by rememberSaveable { mutableStateOf(SidePanel.NONE.name) }
     var localSelectedSubjectId by rememberSaveable { mutableStateOf<String?>(null) }
     var recordSubjectId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -170,6 +171,7 @@ private fun Workbench(
                 tab = tab,
                 state = state,
                 onTab = {
+                    if (it == tab) tabVisit++
                     tabName = it.name
                     panelName = SidePanel.NONE.name
                 },
@@ -241,6 +243,7 @@ private fun Workbench(
                     state = state,
                     nowEpochMs = tickNow,
                     foldPosture = foldPosture,
+                    tabVisit = tabVisit,
                 )
 
                 tab == MainTab.JOURNAL -> JournalTab(
@@ -248,6 +251,7 @@ private fun Workbench(
                     state = state,
                     nowEpochMs = tickNow,
                     foldPosture = foldPosture,
+                    tabVisit = tabVisit,
                 )
 
                 else -> StatisticsTab(

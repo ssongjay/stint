@@ -65,7 +65,13 @@ private val MorningPlan = Color(0xFFECE3CE)
 private val AfternoonPlan = Color(0xFFD6DED2)
 private val PlanGold = Color(0xFFB08B46)
 
-private enum class PlanPeriod { AM, PM }
+private enum class PlanPeriod {
+    AM, PM;
+
+    companion object {
+        fun forHour(hour: Int): PlanPeriod = if (hour < 12) AM else PM
+    }
+}
 
 private data class PendingPlanSave(val hour: Int, val expectedRevision: Long, val plan: HourPlan?)
 
@@ -75,11 +81,12 @@ internal fun PlanTab(
     state: ClientState,
     nowEpochMs: Long,
     foldPosture: FoldPosture,
+    tabVisit: Int,
 ) {
-    val today = localDate(nowEpochMs)
+    val now = localDateTime(nowEpochMs)
+    val today = now.date
     var selectedDate by remember { mutableStateOf(today) }
-    var period by remember { mutableStateOf(PlanPeriod.AM) }
-    var highlighted by remember { mutableStateOf<Int?>(null) }
+    var chosenPeriod by remember(tabVisit) { mutableStateOf<PlanPeriod?>(null) }
     var draft by remember { mutableStateOf<HourPlanDraft?>(null) }
     var savedDraft by remember { mutableStateOf<HourPlanDraft?>(null) }
     var expectedPlanRevision by remember { mutableLongStateOf(0L) }
@@ -91,6 +98,12 @@ internal fun PlanTab(
     val day = planning.day?.takeIf { it.date == selectedDate.toString() }
     val connected = state.connection == ConnectionStatus.CONNECTED && !planning.saving
     val selectedHour = draft?.hour
+    val period = if (selectedHour == null) {
+        chosenPeriod ?: PlanPeriod.forHour(now.hour)
+    } else {
+        PlanPeriod.forHour(selectedHour)
+    }
+    var highlighted by remember(period) { mutableStateOf<Int?>(null) }
 
     fun closeHour() {
         draft = null
@@ -177,7 +190,7 @@ internal fun PlanTab(
             onHighlight = { highlighted = it },
             onSelect = { index -> openHour((if (period == PlanPeriod.AM) 0 else 12) + index) },
             onPeriod = {
-                period = it
+                chosenPeriod = it
                 highlighted = null
             },
             onBack = ::closeEditor,

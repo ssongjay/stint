@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.PixelCopy
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.lifecycle.Lifecycle
@@ -18,6 +19,8 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.stint.app.client.StintController
 import dev.stint.app.ui.journalSlotLabel
+import dev.stint.app.ui.localDate
+import dev.stint.app.ui.localDateTime
 import dev.stint.shared.ConnectionSettings
 import dev.stint.shared.AppBackground
 import dev.stint.shared.ConnectionStatus
@@ -37,7 +40,9 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
+import kotlinx.datetime.DateTimeUnit
 import kotlinx.datetime.TimeZone
+import kotlinx.datetime.minus
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -78,6 +83,56 @@ class PlanningAcceptanceTest {
     fun closeProductionActivity() {
         scenario?.close()
         scenario = null
+    }
+
+    @Test
+    fun planningOpensAtTheCurrentHalfDayAndResetsOnReselection() {
+        val launched = launchConnectedProductionActivity()
+        val controller = viewModel(launched).controller
+        val hour = localDateTime(controller.state.value.serverNowEpochMs).hour
+        val current = if (hour < 12) "오전" else "오후"
+        val other = if (hour < 12) "오후" else "오전"
+
+        clickExact("계획")
+        awaitLoadedDay(controller)
+        assertOwnText("$current 일정")
+        clickExact(other)
+        assertOwnText("$other 일정")
+        tapSelectedTab("계획")
+        assertOwnText("$current 일정")
+    }
+
+    @Test
+    fun journalReturnsToTodayAndKeepsAnOpenDraftOnItsOriginalDate() {
+        val launched = launchConnectedProductionActivity()
+        val controller = viewModel(launched).controller
+        val today = localDate(controller.state.value.serverNowEpochMs)
+        val yesterday = today.minus(1, DateTimeUnit.DAY)
+
+        clickExact("기록")
+        awaitJournal(controller) { it.date == today.toString() }
+        clickExact("이전 날짜")
+        awaitJournal(controller) { it.date == yesterday.toString() }
+        tapSelectedTab("기록")
+        awaitJournal(controller) { it.date == today.toString() }
+
+        clickExact("이전 날짜")
+        awaitJournal(controller) { it.date == yesterday.toString() }
+        clickExact("집중")
+        clickExact("기록")
+        awaitJournal(controller) { it.date == today.toString() }
+
+        clickExact("이전 날짜")
+        awaitJournal(controller) { it.date == yesterday.toString() }
+        clickExact("+ 기록")
+        val draft = "어제 쓰던 초안"
+        setEditableValue(description = null, hint = "있었던 일과 그때의 감정", value = draft)
+        launched.recreate()
+        assertOwnText(draft)
+        awaitJournal(controller) { it.date == yesterday.toString() }
+        clickExact("기록 편집 닫기")
+        clickExact("버리고 닫기")
+        awaitJournal(controller) { it.date == today.toString() }
     }
 
     @Test
@@ -410,12 +465,12 @@ class PlanningAcceptanceTest {
             ?: throw AssertionError("The isolated planning day must contain at least one blank hour")
 
     private fun openBlankHour(hour: Int) {
-        if (hour >= 12) clickExact("오후")
+        selectPeriodForHour(hour)
         clickExact(hourDescription(hour, "빈 시간"))
     }
 
     private fun assertHourButton(hour: Int, title: String) {
-        if (hour >= 12) clickExact("오후")
+        selectPeriodForHour(hour)
         val expected = hourDescription(hour, title)
         val hourPrefix = hourDescription(hour, "")
         val deadline = SystemClock.elapsedRealtime() + 10_000L
@@ -439,8 +494,36 @@ class PlanningAcceptanceTest {
         throw AssertionError("Timed out waiting for hour $expected; ${visibleLabels()}")
     }
 
+    private fun selectPeriodForHour(hour: Int) {
+        val period = if (hour >= 12) "오후" else "오전"
+        var currentHeading: String? = null
+        waitUntil("the hourly plan overview") {
+            currentHeading = ownAccessibilityTree().firstNotNullOfOrNull { node ->
+                node.text?.toString()?.takeIf { it == "오전 일정" || it == "오후 일정" }
+            }
+            currentHeading != null
+        }
+        if (currentHeading != "$period 일정") clickExact(period)
+    }
+
     private fun hourDescription(hour: Int, title: String): String =
         "${hour.toString().padStart(2, '0')}:00–${(hour + 1).toString().padStart(2, '0')}:00 $title"
+
+    private fun tapSelectedTab(label: String) {
+        val tab = ownAccessibilityTree().first { it.text?.toString() == label && it.isVisibleToUser }
+        val bounds = android.graphics.Rect().also(tab::getBoundsInScreen)
+        val downTime = SystemClock.uptimeMillis()
+        for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+            val event = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action,
+                bounds.exactCenterX(), bounds.exactCenterY(), 0)
+            try {
+                instrumentation.sendPointerSync(event)
+            } finally {
+                event.recycle()
+            }
+        }
+        instrumentation.waitForIdleSync()
+    }
 
     private fun setTitle(value: String) {
         setEditableValue(description = "시간 제목 입력", hint = "시간 제목", value = value)

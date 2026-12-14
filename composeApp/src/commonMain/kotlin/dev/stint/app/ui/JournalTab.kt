@@ -76,13 +76,17 @@ private data class ObservationEditorState(
     val originalMinute: Int,
     val originalText: String,
     val isNew: Boolean,
+    val date: String,
 ) {
     companion object {
         val Saver = listSaver<ObservationEditorState?, Any>(
-            save = { editor -> editor?.let { listOf(it.id, it.originalMinute, it.originalText, it.isNew) }.orEmpty() },
+            save = { editor -> editor?.let { listOf(it.id, it.originalMinute, it.originalText, it.isNew, it.date) }.orEmpty() },
             restore = { values ->
                 values.takeIf { it.isNotEmpty() }?.let {
-                    ObservationEditorState(it[0] as String, it[1] as Int, it[2] as String, it[3] as Boolean)
+                    ObservationEditorState(
+                        it[0] as String, it[1] as Int, it[2] as String, it[3] as Boolean,
+                        it.getOrNull(4) as? String ?: "",
+                    )
                 }
             },
         )
@@ -96,15 +100,20 @@ internal fun JournalTab(
     state: ClientState,
     nowEpochMs: Long,
     foldPosture: FoldPosture,
+    tabVisit: Int,
 ) {
-    val timeZone = remember { TimeZone.currentSystemDefault() }
-    val today = localDate(nowEpochMs)
-    var selectedDateText by rememberSaveable { mutableStateOf(today.toString()) }
-    val selectedDate = runCatching { LocalDate.parse(selectedDateText) }.getOrDefault(today)
-    val journal = state.journal
-    val displayedDay = journal.day?.takeIf { it.date == selectedDate.toString() }
+    val timeZone = TimeZone.currentSystemDefault()
+    val now = Instant.fromEpochMilliseconds(nowEpochMs).toLocalDateTime(timeZone)
+    val today = now.date
+    var browsedDate by remember(today, tabVisit) { mutableStateOf<LocalDate?>(null) }
     var editor by rememberSaveable(stateSaver = ObservationEditorState.Saver) { mutableStateOf<ObservationEditorState?>(null) }
-    var editingMemoSessionId by remember { mutableStateOf<String?>(null) }
+    var editingMemo by remember { mutableStateOf<Pair<String, LocalDate>?>(null) }
+    // Browsing follows today by default. A draft keeps its original date through midnight or recreation.
+    val editorDate = editor?.date?.takeIf(String::isNotBlank)?.let(LocalDate::parse)
+    val selectedDate = editorDate ?: editingMemo?.second ?: browsedDate ?: today
+    val selectedDateText = selectedDate.toString()
+    val journal = state.journal
+    val displayedDay = journal.day?.takeIf { it.date == selectedDateText }
     val connected = state.connection == ConnectionStatus.CONNECTED
 
     LaunchedEffect(selectedDateText, timeZone.id) {
@@ -115,25 +124,25 @@ internal fun JournalTab(
     }
 
     fun openNewObservation(slotOverride: Int? = null) {
-        val now = Instant.fromEpochMilliseconds(nowEpochMs).toLocalDateTime(timeZone).time
         val slot = slotOverride ?: journalSlotStart(now.hour, now.minute)
         editor = ObservationEditorState(
             id = "${nowEpochMs}-${Random.nextInt().toUInt()}",
             originalMinute = slot,
             originalText = "",
             isNew = true,
+            date = selectedDateText,
         )
     }
 
     val changeDate: (LocalDate) -> Unit = { date ->
-        selectedDateText = date.toString()
+        browsedDate = date.takeUnless { it == today }
         editor = null
-        editingMemoSessionId = null
+        editingMemo = null
     }
 
     val editObservation: (Observation) -> Unit = { observation ->
         editor = ObservationEditorState(
-            observation.id, observation.minuteOfDay, observation.text, isNew = false,
+            observation.id, observation.minuteOfDay, observation.text, isNew = false, date = selectedDateText,
         )
     }
     val reorder: (JournalChange.ReorderSlot) -> Unit = {
@@ -174,10 +183,10 @@ internal fun JournalTab(
                 day = displayedDay,
                 state = state,
                 timeZone = timeZone,
-                editingMemoSessionId = editingMemoSessionId,
-                onEditMemo = { editingMemoSessionId = it },
-                onCloseMemo = { editingMemoSessionId = null },
-                onSaveMemo = { id, memo -> controller.saveMemo(id, memo); editingMemoSessionId = null },
+                editingMemoSessionId = editingMemo?.first,
+                onEditMemo = { editingMemo = it to selectedDate },
+                onCloseMemo = { editingMemo = null },
+                onSaveMemo = { id, memo -> controller.saveMemo(id, memo); editingMemo = null },
                 onEditObservation = editObservation,
                 onAddObservation = ::openNewObservation,
                 onReorder = reorder,
