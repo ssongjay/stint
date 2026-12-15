@@ -22,14 +22,8 @@ class PlanningDialTest {
     }
 
     @Test
-    fun `hit testing returns the painted segment without changing geometry`() {
-        val segments = (0 until 12).map { index ->
-            PlanningDialSegment(
-                from = index / 12f - 1f / 24f,
-                to = index / 12f + 1f / 24f,
-                color = Color.Black,
-            )
-        }
+    fun `hour segments are drawn and hit tested between consecutive ticks`() {
+        val segments = List(12) { index -> PlanningDialSegment(index, Color.Black) }
         val size = Size(320f, 320f)
         fun point(turn: Float, radius: Float = 110f): Offset {
             val angle = turn * 2f * PI.toFloat() - PI.toFloat() / 2f
@@ -39,9 +33,13 @@ class PlanningDialTest {
             )
         }
 
+        segments.forEachIndexed { hourIndex, segment ->
+            assertEquals(hourIndex / 12f, segment.from)
+            assertEquals((hourIndex + 1) / 12f, segment.to)
+            assertEquals(hourIndex, planningDialSegmentAt(point((hourIndex + .1f) / 12f), size, segments))
+            assertEquals(hourIndex, planningDialSegmentAt(point((hourIndex + .9f) / 12f), size, segments))
+        }
         assertEquals(0, planningDialSegmentAt(point(0f), size, segments))
-        assertEquals(3, planningDialSegmentAt(point(.25f), size, segments))
-        assertEquals(11, planningDialSegmentAt(point(11f / 12f), size, segments))
         assertNull(planningDialSegmentAt(point(.25f, radius = 40f), size, segments))
         assertNull(planningDialSegmentAt(point(.25f, radius = 150f), size, segments))
     }

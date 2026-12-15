@@ -46,11 +46,13 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 internal data class PlanningDialSegment(
-    /** Clockwise turns measured from twelve o'clock. Values may cross the zero boundary. */
-    val from: Float,
-    val to: Float,
+    val hourIndex: Int,
     val color: Color,
-)
+) {
+    /** Clockwise turns measured from the start of the displayed half day. */
+    val from: Float get() = hourIndex / 12f
+    val to: Float get() = (hourIndex + 1) / 12f
+}
 
 internal fun planningDialSegmentAt(
     position: Offset,

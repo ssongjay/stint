@@ -312,8 +312,7 @@ private fun PlanningClock(
         val segments = List(12) { index ->
             val plan = day?.hours?.firstOrNull { it.hour == periodStart + index }
             PlanningDialSegment(
-                from = (index - .5f) / 12f,
-                to = (index + .5f) / 12f,
+                hourIndex = index,
                 color = when {
                     plan != null && index % 3 == 0 -> Clay
                     plan != null && index % 2 == 0 -> Forest
