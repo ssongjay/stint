@@ -11,7 +11,13 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.setValue
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.Lifecycle
@@ -40,14 +46,32 @@ class MainActivity : ComponentActivity() {
     // 화면 회전·접힘 전환으로 Activity가 다시 만들어져도 Application의 컨트롤러는 그대로 쓴다.
     private val viewModel: StintViewModel by viewModels()
     private val controller get() = viewModel.controller
+    private lateinit var habitRecoveryStore: HabitRecoveryStore
+    private lateinit var habitRecoveryCoordinator: HabitRecoveryCoordinator
+    private var enableHabitRecoveryAfterPermission = false
+    private var habitRecoveryEnabled by mutableStateOf(false)
+    private var habitNotificationsAllowed by mutableStateOf(false)
+    private var habitDestinationId by mutableStateOf<String?>(null)
     private val notificationPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted) startTimerStatus()
+        habitNotificationsAllowed = canPostHabitRecoveryNotifications(this)
+        if (granted && enableHabitRecoveryAfterPermission) {
+            habitRecoveryStore.setEnabled(true)
+            habitRecoveryEnabled = true
+            reconcileHabitRecoverySchedule(this)
+        }
+        enableHabitRecoveryAfterPermission = false
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        habitRecoveryStore = HabitRecoveryStore(this)
+        habitRecoveryCoordinator = HabitRecoveryCoordinator(this)
+        habitRecoveryEnabled = habitRecoveryStore.enabled()
+        habitNotificationsAllowed = canPostHabitRecoveryNotifications(this)
+        acceptHabitDestination(intent)
         if (Build.VERSION.SDK_INT >= 35) {
             // Both app backgrounds are light beneath the Android edge-to-edge status bar.
             WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = true
@@ -59,6 +83,11 @@ class MainActivity : ComponentActivity() {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 controller.state.map { it.snapshot?.timer?.status?.let { status -> status != TimerStatus.IDLE } == true }
                     .distinctUntilChanged().collect { active -> if (active) startTimerStatus() }
+            }
+        }
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                controller.state.collect(habitRecoveryCoordinator::update)
             }
         }
         val windowInfoTracker = WindowInfoTracker.getOrCreate(this)
@@ -73,6 +102,12 @@ class MainActivity : ComponentActivity() {
                 }
             }
             StintApp(controller, foldPosture, appSettingsContent = {
+                HabitRecoverySettings(
+                    enabled = habitRecoveryEnabled,
+                    notificationsAllowed = habitNotificationsAllowed,
+                    onEnabledChange = ::onHabitRecoverySettingChanged,
+                )
+                Spacer(Modifier.height(24.dp))
                 AndroidUpdateSection(viewModel.updater, BuildConfig.VERSION_NAME)
             }, onTestNotification = {
                 if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -87,12 +122,51 @@ class MainActivity : ComponentActivity() {
                         )))
                     "테스트 알림을 보냈어요. 무음·방해 금지 설정에 따라 소리가 나지 않을 수 있어요."
                 }
+            }, habitDestinationId = habitDestinationId, onHabitDestinationConsumed = {
+                habitDestinationId = null
             })
         }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        acceptHabitDestination(intent)
+    }
+
     override fun onResume() {
         super.onResume()
         startTimerStatus()
+        habitRecoveryEnabled = habitRecoveryStore.enabled()
+        habitNotificationsAllowed = canPostHabitRecoveryNotifications(this)
+        reconcileHabitRecoverySchedule(this)
+    }
+
+    private fun onHabitRecoverySettingChanged(enabled: Boolean) {
+        if (!enabled) {
+            enableHabitRecoveryAfterPermission = false
+            habitRecoveryStore.setEnabled(false)
+            habitRecoveryEnabled = false
+            reconcileHabitRecoverySchedule(this)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            enableHabitRecoveryAfterPermission = true
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+        habitRecoveryStore.setEnabled(true)
+        habitRecoveryEnabled = true
+        habitNotificationsAllowed = canPostHabitRecoveryNotifications(this)
+        reconcileHabitRecoverySchedule(this)
+    }
+
+    private fun acceptHabitDestination(intent: Intent?) {
+        if (intent?.action == ACTION_OPEN_HABIT) {
+            habitDestinationId = intent.getStringExtra(EXTRA_HABIT_ID)
+        }
     }
 
     private fun startTimerStatus() {

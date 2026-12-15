@@ -8,6 +8,10 @@ import dev.stint.shared.ConnectionSettings
 import dev.stint.shared.ConnectionStatus
 import dev.stint.shared.DayPlan
 import dev.stint.shared.HourPlan
+import dev.stint.shared.HabitChange
+import dev.stint.shared.HabitDashboard
+import dev.stint.shared.HabitMutationRequest
+import dev.stint.shared.HabitState
 import dev.stint.shared.JournalChange
 import dev.stint.shared.JournalDay
 import dev.stint.shared.JournalMutationRequest
@@ -89,6 +93,7 @@ class StintController(
     private var syncJob: Job? = null
     private var planJob: Job? = null
     private var journalJob: Job? = null
+    private var habitJob: Job? = null
     private var tickerJob: Job? = null
     // 연결 주소나 키가 바뀐 뒤 예전 연결의 늦은 응답이 새 계정 상태를 덮지 못하게 한다.
     @Volatile private var identityGeneration = 0L
@@ -104,6 +109,11 @@ class StintController(
     @Volatile private var journalFollowUpRevision: Long? = null
     @Volatile private var journalZoneId: String? = null
     @Volatile private var pendingJournalAck: JournalChange? = null
+    @Volatile private var habitsOpen = false
+    @Volatile private var habitRequestId: String? = null
+    @Volatile private var habitFollowUpRevision: Long? = null
+    @Volatile private var pendingHabitAck: HabitChange? = null
+    @Volatile private var pendingHabitAckRevision: Long? = null
 
     private val initialSettings = localStore.loadSettings().ensureDevice(newId)
     private val initialValidation = if (initialSettings.isComplete()) {
@@ -174,6 +184,11 @@ class StintController(
                 journalFollowUpRevision = null
                 journalZoneId = null
                 pendingJournalAck = null
+                habitJob = null
+                habitRequestId = null
+                habitFollowUpRevision = null
+                pendingHabitAck = null
+                pendingHabitAckRevision = null
                 val cached = if (identityChanged) localStore.loadSnapshot() else _state.value.snapshot
                 _state.update {
                     it.copy(
@@ -184,6 +199,7 @@ class StintController(
                         message = null,
                         planning = it.planning.copy(day = null, loading = false, saving = false, error = null),
                         journal = JournalState(),
+                        habits = HabitState(),
                     )
                 }
                 restartSync()
@@ -387,6 +403,27 @@ class StintController(
         launchJournalMutation(date, zoneId, change, expectedJournalRevision)
     }
 
+    override fun setHabitsOpen(open: Boolean) {
+        if (closed || habitsOpen == open) return
+        habitsOpen = open
+        if (!open) {
+            habitJob?.cancel()
+            habitJob = null
+            habitRequestId = null
+            _state.update { it.copy(habits = it.habits.copy(loading = false)) }
+            return
+        }
+        requestHabits(identityGeneration)
+    }
+
+    override fun refreshHabits() {
+        if (!closed && habitsOpen) requestHabits(identityGeneration, force = true)
+    }
+
+    override fun saveHabitChange(change: HabitChange, expectedHabitRevision: Long) {
+        launchHabitMutation(change, expectedHabitRevision)
+    }
+
     override fun refresh() {
         if (closed || !_state.value.settings.isComplete()) return
         val settings = _state.value.settings
@@ -398,6 +435,7 @@ class StintController(
         if (!journal.saving && zoneId != null) {
             journal.date?.let { requestJournal(it, zoneId, generation, force = true) }
         }
+        if (habitsOpen && !_state.value.habits.saving) requestHabits(generation, force = true)
     }
 
     override fun dismissMessage() {
@@ -430,6 +468,7 @@ class StintController(
         syncJob?.cancel()
         planJob?.cancel()
         journalJob?.cancel()
+        habitJob?.cancel()
         identityJob.cancel()
         tickerJob?.cancel()
         ownedJob?.cancel()
@@ -749,6 +788,135 @@ class StintController(
                                 journal = if (selected) it.journal.copy(saving = false) else it.journal,
                             )
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun launchHabitMutation(change: HabitChange, expectedHabitRevision: Long) {
+        if (closed) return
+        val invoked = _state.value
+        if (invoked.connection != ConnectionStatus.CONNECTED) {
+            setHabitError("연결이 복구된 뒤 다시 시도해 주세요.")
+            return
+        }
+        if (invoked.habits.saving) return
+        val dashboardRevision = invoked.habits.dashboard?.revision
+        val marker = invoked.snapshot?.habitRevision
+        if (invoked.snapshot == null || dashboardRevision != expectedHabitRevision ||
+            marker?.let { it > expectedHabitRevision } == true
+        ) {
+            setHabitError("다른 기기에서 습관이 변경됐어요. 최신 내용을 다시 불러와 주세요.")
+            requestHabits(identityGeneration, force = true)
+            return
+        }
+        val settings = invoked.settings
+        val generation = identityGeneration
+        identityScope.launch {
+            mutationMutex.withLock {
+                if (generation != identityGeneration) return@withLock
+                val current = _state.value
+                val snapshot = current.snapshot
+                if (current.connection != ConnectionStatus.CONNECTED || snapshot == null) {
+                    setHabitError("연결이 복구된 뒤 다시 시도해 주세요.")
+                    return@withLock
+                }
+                if (current.habits.dashboard?.revision != expectedHabitRevision) {
+                    setHabitError("다른 기기에서 습관이 변경됐어요. 최신 내용을 다시 불러왔어요.")
+                    requestHabits(generation, force = true)
+                    return@withLock
+                }
+                if (snapshot.habitRevision?.let { it > expectedHabitRevision } == true) {
+                    setHabitError("다른 기기에서 습관이 변경됐어요. 최신 내용을 다시 불러왔어요.")
+                    requestHabits(generation, force = true)
+                    return@withLock
+                }
+                habitJob?.cancel()
+                habitJob = null
+                habitRequestId = null
+                val context = MutationContext(
+                    commandId = newId(),
+                    expectedRevision = snapshot.revision,
+                    deviceId = settings.deviceId,
+                    deviceName = settings.deviceName,
+                )
+                _state.update {
+                    it.copy(
+                        working = true,
+                        message = null,
+                        habits = it.habits.copy(
+                            saving = true,
+                            loading = false,
+                            error = null,
+                            lastSavedChange = null,
+                        ),
+                    )
+                }
+                pendingHabitAck = change
+                pendingHabitAckRevision = null
+                try {
+                    val updated = mutate(
+                        settings,
+                        "/v1/habits",
+                        HabitMutationRequest(context, expectedHabitRevision, change),
+                        HttpMethod.PUT,
+                    )
+                    applySnapshot(updated, generation)
+                    pendingHabitAckRevision = updated.habitRevision
+                    if (habitsOpen) {
+                        fetchHabits(settings, generation, newHabitRequest(), saving = true)
+                    } else {
+                        pendingHabitAck = null
+                        pendingHabitAckRevision = null
+                    }
+                } catch (conflict: RevisionConflict) {
+                    pendingHabitAck = null
+                    pendingHabitAckRevision = null
+                    conflict.snapshot?.let { applySnapshot(it, generation) }
+                    if (generation == identityGeneration) {
+                        _state.update {
+                            it.copy(
+                                message = "다른 기기에서 습관이 변경됐어요. 최신 내용을 불러왔습니다.",
+                                habits = it.habits.copy(saving = false, lastSavedChange = null),
+                            )
+                        }
+                        if (habitsOpen) requestHabits(generation, force = true)
+                    }
+                } catch (failure: ClientRejected) {
+                    pendingHabitAck = null
+                    pendingHabitAckRevision = null
+                    if (generation == identityGeneration) {
+                        _state.update {
+                            it.copy(
+                                habits = it.habits.copy(
+                                    saving = false,
+                                    error = failure.message,
+                                    lastSavedChange = null,
+                                ),
+                            )
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                    pendingHabitAck = null
+                    pendingHabitAckRevision = null
+                    if (generation == identityGeneration) {
+                        _state.update {
+                            it.copy(
+                                habits = it.habits.copy(
+                                    saving = false,
+                                    error = "습관을 저장하지 못했어요. 연결을 확인해 주세요.",
+                                    lastSavedChange = null,
+                                ),
+                            )
+                        }
+                    }
+                    markOffline(generation)
+                } finally {
+                    if (generation == identityGeneration) {
+                        _state.update { it.copy(working = false, habits = it.habits.copy(saving = false)) }
                     }
                 }
             }
@@ -1090,6 +1258,116 @@ class StintController(
         }
     }
 
+    private fun requestHabits(generation: Long, force: Boolean = false) {
+        if (generation != identityGeneration || closed || !habitsOpen || !_state.value.settings.isComplete()) return
+        val current = _state.value.habits
+        if (current.saving) return
+        if (!force && current.loading) return
+        habitJob?.cancel()
+        val requestId = newHabitRequest()
+        _state.update {
+            it.copy(
+                habits = it.habits.copy(
+                    loading = true,
+                    saving = false,
+                    error = null,
+                ),
+            )
+        }
+        val settings = _state.value.settings
+        habitJob = identityScope.launch { fetchHabits(settings, generation, requestId) }
+    }
+
+    private fun newHabitRequest(): String = newId().also { habitRequestId = it }
+
+    private suspend fun fetchHabits(
+        settings: ConnectionSettings,
+        generation: Long,
+        requestId: String,
+        saving: Boolean = false,
+    ): Boolean {
+        if (!habitRequestMatches(generation, requestId)) return false
+        return try {
+            val response = client.get(url(settings, "/v1/habits")) { authenticatedHeaders(settings) }
+            if (!response.status.isSuccess()) throw RemoteFailure("습관을 불러오지 못했어요.")
+            val dashboard = response.body<HabitDashboard>()
+            if (!habitRequestMatches(generation, requestId)) return false
+            val currentDashboard = _state.value.habits.dashboard
+            val accepted = if (currentDashboard != null && currentDashboard.revision > dashboard.revision) {
+                currentDashboard
+            } else {
+                dashboard
+            }
+            val marker = _state.value.snapshot?.habitRevision
+            val caughtUp = marker == null || marker <= accepted.revision
+            val pendingAck = pendingHabitAck
+            val acknowledgement = pendingAck?.takeIf {
+                caughtUp && pendingHabitAckRevision?.let { revision -> accepted.revision >= revision } == true
+            }
+            _state.update {
+                it.copy(
+                    habits = it.habits.copy(
+                        dashboard = accepted,
+                        loading = false,
+                        saving = false,
+                        error = null,
+                        lastSavedChange = acknowledgement ?: it.habits.lastSavedChange,
+                    ),
+                )
+            }
+            if (acknowledgement != null) {
+                pendingHabitAck = null
+                pendingHabitAckRevision = null
+            }
+            var needsFollowUp = false
+            when {
+                caughtUp -> habitFollowUpRevision = null
+                marker != habitFollowUpRevision && habitRequestMatches(generation, requestId) -> {
+                    habitFollowUpRevision = marker
+                    habitJob = null
+                    needsFollowUp = true
+                    requestHabits(generation, force = true)
+                }
+            }
+            !needsFollowUp
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            if (habitRequestMatches(generation, requestId)) {
+                _state.update {
+                    it.copy(
+                        habits = it.habits.copy(
+                            loading = false,
+                            saving = false,
+                            error = if (saving) {
+                                "습관은 저장됐지만 최신 내용을 불러오지 못했어요."
+                            } else {
+                                "습관을 불러오지 못했어요. 다시 시도해 주세요."
+                            },
+                        ),
+                    )
+                }
+            }
+            false
+        }
+    }
+
+    private fun habitRequestMatches(generation: Long, requestId: String): Boolean =
+        generation == identityGeneration && habitsOpen && habitRequestId == requestId
+
+    private fun setHabitError(message: String) {
+        _state.update {
+            it.copy(
+                habits = it.habits.copy(
+                    loading = false,
+                    saving = false,
+                    error = message,
+                    lastSavedChange = null,
+                ),
+            )
+        }
+    }
+
     /** 어느 수신 통로든 revision과 서버 시각이 현재 상태보다 역행하는 Snapshot은 거부한다. */
     private suspend fun applySnapshot(snapshot: Snapshot, generation: Long): Boolean = snapshotMutex.withLock {
         if (generation != identityGeneration) return@withLock false
@@ -1129,6 +1407,15 @@ class StintController(
             (journal.day == null || journalChanged || domainChanged || (!wasConnected && journal.error != null))
         ) {
             requestJournal(journalDate, zoneId, generation, force = true)
+        }
+        val habits = _state.value.habits
+        val habitsChanged = snapshot.habitRevision?.let { marker ->
+            habits.dashboard?.revision?.let { marker > it } ?: true
+        } == true
+        if (habitsOpen && !habits.loading && !habits.saving &&
+            (habits.dashboard == null || habitsChanged || (!wasConnected && habits.error != null))
+        ) {
+            requestHabits(generation, force = true)
         }
         true
     }

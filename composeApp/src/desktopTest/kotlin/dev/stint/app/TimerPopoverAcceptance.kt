@@ -11,6 +11,7 @@ import dev.stint.shared.ClientState
 import dev.stint.shared.ConnectionSettings
 import dev.stint.shared.ConnectionStatus
 import dev.stint.shared.FocusSession
+import dev.stint.shared.HabitChange
 import dev.stint.shared.HourPlan
 import dev.stint.shared.PlanCycle
 import dev.stint.shared.Snapshot
@@ -74,6 +75,9 @@ private class FakePopoverController(active: Boolean) : ClientController {
     override fun savePlanDefault(cycle: PlanCycle, expectedPlanRevision: Long) = Unit
     override fun selectJournalDate(date: String?, zoneId: String) = Unit
     override fun saveJournalChange(date: String, zoneId: String, change: dev.stint.shared.JournalChange, expectedJournalRevision: Long) = Unit
+    override fun setHabitsOpen(open: Boolean) = Unit
+    override fun refreshHabits() = Unit
+    override fun saveHabitChange(change: HabitChange, expectedHabitRevision: Long) = Unit
     override fun refresh() = Unit
     override fun dismissMessage() = Unit
     override fun setClockStyle(style: TimerClockStyle) = Unit

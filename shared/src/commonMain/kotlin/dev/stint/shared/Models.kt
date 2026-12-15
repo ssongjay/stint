@@ -85,6 +85,7 @@ data class Snapshot(
     val recentMemos: List<String> = emptyList(),
     val planRevision: Long? = null,
     val journalRevision: Long? = null,
+    val habitRevision: Long? = null,
 )
 
 /**

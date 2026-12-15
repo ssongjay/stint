@@ -1,6 +1,7 @@
 package dev.stint.server
 
 import dev.stint.shared.ApiError
+import dev.stint.shared.HabitMutationRequest
 import dev.stint.shared.SaveHourPlanRequest
 import dev.stint.shared.JournalMutationRequest
 import dev.stint.shared.SaveMemoRequest
@@ -220,6 +221,39 @@ internal fun Application.stintModule(
                 val result = withContext(Dispatchers.IO) { repository.mutateJournal(date, zone, request) }
                 if (result.changed) events.publish(result.snapshot)
                 call.respond(result.snapshot)
+            }
+
+            get("/habits") {
+                if (!call.hasValidToken(config.authToken)) return@get
+                val device = call.requireDevice() ?: return@get
+                val dashboard = withContext(Dispatchers.IO) {
+                    repository.touchDevice(device.first, device.second)
+                    repository.habitDashboard()
+                }
+                call.respond(dashboard)
+            }
+
+            put("/habits") {
+                if (!call.hasValidToken(config.authToken)) return@put
+                val request = call.receive<HabitMutationRequest>()
+                call.requireMatchingDevice(request.context.deviceId, request.context.deviceName) ?: return@put
+                val result = withContext(Dispatchers.IO) { repository.mutateHabit(request) }
+                if (result.changed) events.publish(result.snapshot)
+                call.respond(result.snapshot)
+            }
+
+            get("/habits/recovery") {
+                if (!call.hasValidToken(config.authToken)) return@get
+                val device = call.requireDevice() ?: return@get
+                val date = call.request.queryParameters["date"]
+                    ?: throw ValidationException("Recovery date is required")
+                val zone = call.request.queryParameters["zone"]
+                    ?: throw ValidationException("Time zone is required")
+                val response = withContext(Dispatchers.IO) {
+                    repository.touchDevice(device.first, device.second)
+                    repository.habitRecovery(date, zone)
+                }
+                call.respond(response)
             }
 
             webSocket("/events") {

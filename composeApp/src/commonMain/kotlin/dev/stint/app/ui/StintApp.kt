@@ -69,7 +69,7 @@ import kotlinx.coroutines.delay
 import kotlin.time.TimeSource
 
 private enum class MainTab(val title: String) {
-    PLAN("계획"), FOCUS("집중"), JOURNAL("기록"), RECORDS("통계"),
+    PLAN("계획"), FOCUS("집중"), HABIT("습관"), JOURNAL("기록"), RECORDS("통계"),
 }
 internal enum class SidePanel { NONE, SUBJECT, TIME, SETTINGS }
 
@@ -94,6 +94,8 @@ fun StintApp(
     selectedSubjectId: String? = null,
     onSelectSubject: ((String) -> Unit)? = null,
     appSettingsContent: (@Composable () -> Unit)? = null,
+    habitDestinationId: String? = null,
+    onHabitDestinationConsumed: () -> Unit = {},
 ) {
     // Compose 화면의 유일한 서버 상태 입력. 재구성은 이 StateFlow 변화에서 시작한다.
     val state by controller.state.collectAsState()
@@ -110,7 +112,17 @@ fun StintApp(
                     onDismissMessage = controller::dismissMessage,
                 )
             } else {
-                Workbench(controller, state, foldPosture, onTestNotification, selectedSubjectId, onSelectSubject, appSettingsContent)
+                Workbench(
+                    controller = controller,
+                    state = state,
+                    foldPosture = foldPosture,
+                    onTestNotification = onTestNotification,
+                    externalSelectedSubjectId = selectedSubjectId,
+                    onSelectSubject = onSelectSubject,
+                    appSettingsContent = appSettingsContent,
+                    habitDestinationId = habitDestinationId,
+                    onHabitDestinationConsumed = onHabitDestinationConsumed,
+                )
             }
         }
     }
@@ -125,6 +137,8 @@ private fun Workbench(
     externalSelectedSubjectId: String?,
     onSelectSubject: ((String) -> Unit)?,
     appSettingsContent: (@Composable () -> Unit)?,
+    habitDestinationId: String?,
+    onHabitDestinationConsumed: () -> Unit,
 ) {
     // 탭·열린 패널·주제 선택은 화면 탐색 상태이며 서버 도메인 상태와 분리해 둔다.
     var tabName by rememberSaveable { mutableStateOf(MainTab.FOCUS.name) }
@@ -133,6 +147,7 @@ private fun Workbench(
     var localSelectedSubjectId by rememberSaveable { mutableStateOf<String?>(null) }
     var recordSubjectId by rememberSaveable { mutableStateOf<String?>(null) }
     var editingSubjectId by rememberSaveable { mutableStateOf<String?>(null) }
+    var highlightedHabitId by rememberSaveable { mutableStateOf<String?>(null) }
     var tickNow by remember { mutableLongStateOf(state.serverNowEpochMs) }
 
     val tab = MainTab.entries.firstOrNull { it.name == tabName } ?: MainTab.FOCUS
@@ -152,6 +167,14 @@ private fun Workbench(
         ?: subjects.firstOrNull()?.id
     val selectSubject: (String) -> Unit = { id ->
         if (onSelectSubject != null) onSelectSubject(id) else localSelectedSubjectId = id
+    }
+    LaunchedEffect(habitDestinationId) {
+        if (habitDestinationId != null) {
+            highlightedHabitId = habitDestinationId
+            tabName = MainTab.HABIT.name
+            panelName = SidePanel.NONE.name
+            onHabitDestinationConsumed()
+        }
     }
     // 서버 시각을 받은 뒤에는 단조 시계로 보간해 네트워크 요청 없이 숫자를 갱신한다.
     LaunchedEffect(state.serverNowEpochMs) {
@@ -246,6 +269,16 @@ private fun Workbench(
                     tabVisit = tabVisit,
                 )
 
+                tab == MainTab.HABIT -> HabitTab(
+                    controller = controller,
+                    state = state,
+                    nowEpochMs = tickNow,
+                    foldPosture = foldPosture,
+                    tabVisit = tabVisit,
+                    highlightedHabitId = highlightedHabitId,
+                    onHighlightConsumed = { highlightedHabitId = null },
+                )
+
                 tab == MainTab.JOURNAL -> JournalTab(
                     controller = controller,
                     state = state,
@@ -293,43 +326,65 @@ private fun WorkbenchHeader(
     onClosePanel: (() -> Unit)?,
 ) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val compact = maxWidth < 600.dp
-        val showConnectionLabel = maxWidth >= 350.dp
+        val compact = maxWidth < 760.dp
         Row(
-            modifier = Modifier.fillMaxWidth().height(if (compact) 64.dp else 72.dp).padding(horizontal = if (compact) 12.dp else 24.dp),
+            modifier = Modifier.fillMaxWidth().height(if (compact) 64.dp else 72.dp)
+                .padding(horizontal = if (compact) 8.dp else 24.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Canvas(Modifier.size(if (compact) 12.dp else 15.dp)) { drawCircle(Clay) }
-                if (!compact) {
-                    Spacer(Modifier.width(10.dp))
-                    Text("STINT", color = Ink, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                }
+            if (!compact) {
+                Canvas(Modifier.size(15.dp)) { drawCircle(Clay) }
+                Spacer(Modifier.width(10.dp))
+                Text("STINT", color = Ink, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.width(32.dp))
             }
-            Spacer(Modifier.width(if (compact) 6.dp else 32.dp))
             MainTab.entries.forEach { item ->
                 HeaderTab(item.title, tab == item, compact) { onTab(item) }
             }
-            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
-                ConnectionBadge(
-                    state.connection,
-                    state.snapshot?.timer?.controllingDeviceName,
-                    compact,
-                    showLabel = showConnectionLabel,
-                    onClick = onSettings,
-                )
-            }
-            if (onClosePanel != null) {
-                ScreenCloseButton("설정 패널 닫기", onClosePanel)
+            if (compact) {
+                Spacer(Modifier.weight(1f))
+                if (onClosePanel != null) {
+                    ScreenCloseButton("설정 패널 닫기", onClosePanel)
+                } else {
+                    CompactSettingsButton(state.connection, onSettings)
+                }
             } else {
-                if (!compact) {
+                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                    ConnectionBadge(
+                        state.connection,
+                        state.snapshot?.timer?.controllingDeviceName,
+                        compact = false,
+                        showLabel = true,
+                        onClick = onSettings,
+                    )
+                }
+                if (onClosePanel != null) {
+                    ScreenCloseButton("설정 패널 닫기", onClosePanel)
+                } else {
                     TextButton(onClick = onRefresh, enabled = !state.working) {
                         Text("새로고침", style = MaterialTheme.typography.labelMedium)
                     }
+                    AppSettingsButton(onSettings)
                 }
-                AppSettingsButton(onSettings)
             }
         }
+    }
+}
+
+@Composable
+private fun CompactSettingsButton(status: ConnectionStatus, onClick: () -> Unit) {
+    val (color, label) = when (status) {
+        ConnectionStatus.CONNECTED -> Forest to "동기화됨"
+        ConnectionStatus.CONNECTING -> Clay to "연결 중"
+        ConnectionStatus.OFFLINE -> InkMuted to "오프라인"
+        ConnectionStatus.SETUP -> InkMuted to "연결 설정"
+    }
+    Box(
+        Modifier.size(48.dp).semantics { contentDescription = "설정 · $label" },
+        contentAlignment = Alignment.Center,
+    ) {
+        AppSettingsButton(onClick)
+        Canvas(Modifier.align(Alignment.TopEnd).padding(top = 8.dp, end = 7.dp).size(8.dp)) { drawCircle(color) }
     }
 }
 

@@ -3,6 +3,11 @@ package dev.stint.server
 import dev.stint.shared.MutationContext
 import dev.stint.shared.DayPlan
 import dev.stint.shared.HourPlan
+import dev.stint.shared.HabitChange
+import dev.stint.shared.HabitCompletionKind
+import dev.stint.shared.HabitDashboard
+import dev.stint.shared.HabitMutationRequest
+import dev.stint.shared.HabitRecoveryResponse
 import dev.stint.shared.JournalChange
 import dev.stint.shared.JournalDay
 import dev.stint.shared.JournalMutationRequest
@@ -28,6 +33,7 @@ import kotlinx.serialization.json.Json
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.ZonedDateTime
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -312,6 +318,144 @@ class ApiIntegrationTest {
         }
     }
 
+    @Test
+    fun `habit routes synchronize streaks and suppress recovery after a same day completion`() {
+        val testConfig = testConfigOrSkip()
+        val database = Database(testConfig)
+        reset(database)
+        val now = ZonedDateTime.of(2026, 12, 15, 10, 0, 0, 0, ZoneId.of("Asia/Seoul"))
+            .toInstant().toEpochMilli()
+        val json = Json { ignoreUnknownKeys = true }
+        val authenticated: io.ktor.client.request.HttpRequestBuilder.() -> Unit = {
+            header(HttpHeaders.Authorization, "Bearer ${testConfig.authToken}")
+            header("X-Device-Id", "habit-device")
+            header("X-Device-Name", "Habit%20device")
+        }
+
+        testApplication {
+            application { stintModule(testConfig, database, Clock { now }) }
+
+            assertEquals(HttpStatusCode.Unauthorized, client.get("/v1/habits").status)
+            val snapshot = json.decodeFromString<Snapshot>(
+                client.get("/v1/snapshot") { authenticated() }.bodyAsText(),
+            )
+            val create = HabitMutationRequest(
+                context = MutationContext("habit-create", snapshot.revision, "habit-device", "Habit device"),
+                expectedHabitRevision = snapshot.habitRevision ?: error("Missing habit revision"),
+                change = HabitChange.Save("reading-daily", "독서", "10쪽 읽기", "1쪽 읽기", "Asia/Seoul"),
+            )
+            val createdResponse = client.put("/v1/habits") {
+                authenticated()
+                contentType(ContentType.Application.Json)
+                setBody(Json.encodeToString(create))
+            }
+            assertEquals(HttpStatusCode.OK, createdResponse.status)
+            var current = json.decodeFromString<Snapshot>(createdResponse.bodyAsText())
+
+            database.connection().use { connection ->
+                connection.prepareStatement("UPDATE habits SET starts_on = '2026-12-13' WHERE id = 'reading-daily'")
+                    .use { it.executeUpdate() }
+                connection.prepareStatement(
+                    """
+                    INSERT INTO habit_completions(habit_id, completion_date, completion_kind, completed_at_ms)
+                    VALUES ('reading-daily', '2026-12-13', 'REGULAR', ?)
+                    """.trimIndent(),
+                ).use { statement ->
+                    statement.setLong(1, now - 2 * 24 * 60 * 60 * 1000L)
+                    statement.executeUpdate()
+                }
+            }
+
+            val missed = json.decodeFromString<HabitDashboard>(
+                client.get("/v1/habits") { authenticated() }.bodyAsText(),
+            ).rows.single()
+            assertEquals(0, missed.currentStreakDays)
+            assertTrue(missed.missedYesterday)
+            val recoveryBefore = json.decodeFromString<HabitRecoveryResponse>(
+                client.get("/v1/habits/recovery?date=2026-12-15&zone=Asia%2FSeoul") { authenticated() }.bodyAsText(),
+            )
+            assertEquals("1쪽 읽기", recoveryBefore.candidates.single().tinyAction)
+
+            val complete = HabitMutationRequest(
+                context = create.context.copy(commandId = "habit-complete", expectedRevision = current.revision),
+                expectedHabitRevision = current.habitRevision ?: error("Missing habit revision"),
+                change = HabitChange.SetCompletion("reading-daily", "2026-12-15", HabitCompletionKind.TINY),
+            )
+            val completedResponse = client.put("/v1/habits") {
+                authenticated()
+                contentType(ContentType.Application.Json)
+                setBody(Json.encodeToString(complete))
+            }
+            assertEquals(HttpStatusCode.OK, completedResponse.status)
+            current = json.decodeFromString(completedResponse.bodyAsText())
+            assertEquals(2, current.habitRevision)
+
+            val completed = json.decodeFromString<HabitDashboard>(
+                client.get("/v1/habits") { authenticated() }.bodyAsText(),
+            ).rows.single()
+            assertEquals(HabitCompletionKind.TINY, completed.completion)
+            assertEquals(1, completed.currentStreakDays)
+            assertTrue(
+                json.decodeFromString<HabitRecoveryResponse>(
+                    client.get("/v1/habits/recovery?date=2026-12-15&zone=Asia%2FSeoul") { authenticated() }
+                        .bodyAsText(),
+                ).candidates.isEmpty(),
+            )
+
+            val edit = HabitMutationRequest(
+                context = create.context.copy(commandId = "habit-edit", expectedRevision = current.revision),
+                expectedHabitRevision = current.habitRevision ?: error("Missing habit revision"),
+                change = HabitChange.Save(
+                    "reading-daily",
+                    "매일 독서",
+                    "10쪽 읽기",
+                    "1쪽 읽기",
+                    "America/New_York",
+                ),
+            )
+            val editedResponse = client.put("/v1/habits") {
+                authenticated()
+                contentType(ContentType.Application.Json)
+                setBody(Json.encodeToString(edit))
+            }
+            assertEquals(HttpStatusCode.OK, editedResponse.status)
+            current = json.decodeFromString(editedResponse.bodyAsText())
+            val edited = json.decodeFromString<HabitDashboard>(
+                client.get("/v1/habits") { authenticated() }.bodyAsText(),
+            ).rows.single()
+            assertEquals("Asia/Seoul", edited.habit.scheduleZoneId)
+            assertEquals("2026-12-13", edited.habit.startsOn)
+
+            val archivedResponse = client.put("/v1/habits") {
+                authenticated()
+                contentType(ContentType.Application.Json)
+                setBody(
+                    Json.encodeToString(
+                        HabitMutationRequest(
+                            context = create.context.copy(
+                                commandId = "habit-archive",
+                                expectedRevision = current.revision,
+                            ),
+                            expectedHabitRevision = current.habitRevision ?: error("Missing habit revision"),
+                            change = HabitChange.SetArchived("reading-daily", true),
+                        ),
+                    ),
+                )
+            }
+            assertEquals(HttpStatusCode.OK, archivedResponse.status)
+            val archived = json.decodeFromString<HabitDashboard>(
+                client.get("/v1/habits") { authenticated() }.bodyAsText(),
+            ).rows.single()
+            assertTrue(archived.habit.archived)
+            assertTrue(
+                json.decodeFromString<HabitRecoveryResponse>(
+                    client.get("/v1/habits/recovery?date=2026-12-15&zone=Asia%2FSeoul") { authenticated() }
+                        .bodyAsText(),
+                ).candidates.isEmpty(),
+            )
+        }
+    }
+
     private fun testConfigOrSkip(): ServerConfig {
         val url = System.getenv("STINT_TEST_DB_URL")
         val user = System.getenv("STINT_TEST_DB_USER")
@@ -326,9 +470,9 @@ class ApiIntegrationTest {
             connection.createStatement().use { statement ->
                 statement.execute("SET FOREIGN_KEY_CHECKS=0")
                 listOf(
-                    "processed_commands", "journal_orders", "journal_observations", "hour_plans",
+                    "processed_commands", "habit_completions", "habits", "journal_orders", "journal_observations", "hour_plans",
                     "recent_memos", "focus_sessions", "devices", "timer_state", "subjects",
-                    "journal_state", "plan_state", "app_state",
+                    "habit_state", "journal_state", "plan_state", "app_state",
                 )
                     .forEach { statement.execute("TRUNCATE TABLE $it") }
                 statement.execute("SET FOREIGN_KEY_CHECKS=1")

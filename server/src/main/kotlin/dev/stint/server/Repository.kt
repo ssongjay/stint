@@ -5,6 +5,16 @@ import dev.stint.shared.DayPlan
 import dev.stint.shared.FocusCycle
 import dev.stint.shared.FocusSession
 import dev.stint.shared.HourPlan
+import dev.stint.shared.Habit
+import dev.stint.shared.HabitChange
+import dev.stint.shared.HabitCompletionKind
+import dev.stint.shared.HabitDashboard
+import dev.stint.shared.HabitDashboardRow
+import dev.stint.shared.HabitMutationRequest
+import dev.stint.shared.HabitRecoveryCandidate
+import dev.stint.shared.HabitRecoveryResponse
+import dev.stint.shared.HABIT_ACTION_LIMIT
+import dev.stint.shared.HABIT_NAME_LIMIT
 import dev.stint.shared.JOURNAL_TEXT_LIMIT
 import dev.stint.shared.JournalChange
 import dev.stint.shared.JournalDay
@@ -89,6 +99,71 @@ class StintRepository(
                 val result = readJournalDay(connection, date, bounds)
                 connection.commit()
                 result
+            } catch (error: Exception) {
+                connection.rollbackAndRethrow(error)
+            }
+        }
+    }
+
+    fun habitDashboard(): HabitDashboard = database.connection().use { connection ->
+        connection.transactionIsolation = Connection.TRANSACTION_REPEATABLE_READ
+        connection.isReadOnly = true
+        connection.autoCommit = false
+        try {
+            val result = readHabitDashboard(connection, clock.nowEpochMs())
+            connection.commit()
+            result
+        } catch (error: Exception) {
+            connection.rollbackAndRethrow(error)
+        }
+    }
+
+    fun habitRecovery(date: String, zone: String): HabitRecoveryResponse {
+        validatePlanDate(date)
+        val deliveryZone = parseZone(zone)
+        val now = clock.nowEpochMs()
+        val deliveryNow = Instant.ofEpochMilli(now).atZone(deliveryZone)
+        if (deliveryNow.toLocalDate().toString() != date) throw ValidationException("Recovery date must be today")
+        val nine = deliveryNow.toLocalDate().atTime(9, 0).atZone(deliveryZone)
+        val nextMidnight = deliveryNow.toLocalDate().plusDays(1).atStartOfDay(deliveryZone)
+        if (deliveryNow.isBefore(nine)) {
+            return HabitRecoveryResponse(emptyList(), nine.toInstant().toEpochMilli())
+        }
+        return database.connection().use { connection ->
+            connection.transactionIsolation = Connection.TRANSACTION_REPEATABLE_READ
+            connection.isReadOnly = true
+            connection.autoCommit = false
+            try {
+                var nextCheckAt: Long? = null
+                val candidates = readHabits(connection, includeArchived = false).mapNotNull { habit ->
+                    val habitZone = parseZone(habit.scheduleZoneId)
+                    val habitNow = Instant.ofEpochMilli(now).atZone(habitZone)
+                    val effectiveDate = habitNow.toLocalDate()
+                    val habitMidnight = effectiveDate.plusDays(1).atStartOfDay(habitZone).toInstant().toEpochMilli()
+                    if (habitMidnight < nextMidnight.toInstant().toEpochMilli()) {
+                        nextCheckAt = minOf(nextCheckAt ?: Long.MAX_VALUE, habitMidnight)
+                    }
+                    if (hasHabitCompletion(connection, habit.id, effectiveDate)) return@mapNotNull null
+                    val missedDate = effectiveDate.minusDays(1)
+                    if (missedDate.isBefore(LocalDate.parse(habit.startsOn)) ||
+                        hasHabitCompletion(connection, habit.id, missedDate)
+                    ) return@mapNotNull null
+                    val priorDate = missedDate.minusDays(1)
+                    val firstMiss = missedDate.toString() == habit.startsOn ||
+                        hasHabitCompletion(connection, habit.id, priorDate)
+                    if (!firstMiss) return@mapNotNull null
+                    HabitRecoveryCandidate(
+                        habitId = habit.id,
+                        habitName = habit.name,
+                        tinyAction = habit.tinyAction,
+                        recoveryKey = "${habit.id}:${missedDate}",
+                        expiresAtEpochMs = minOf(nextMidnight.toInstant().toEpochMilli(), habitMidnight),
+                    )
+                }
+                connection.commit()
+                val nextDeliveryMorning = deliveryNow.toLocalDate().plusDays(1).atTime(9, 0)
+                    .atZone(deliveryZone).toInstant().toEpochMilli()
+                HabitRecoveryResponse(candidates, nextCheckAt ?: nextDeliveryMorning)
             } catch (error: Exception) {
                 connection.rollbackAndRethrow(error)
             }
@@ -304,6 +379,15 @@ class StintRepository(
         }
     }
 
+    fun mutateHabit(request: HabitMutationRequest): MutationResult =
+        mutate(request.context, expectedHabitRevision = request.expectedHabitRevision) { connection, now, _ ->
+            when (val change = request.change) {
+                is HabitChange.Save -> saveHabit(connection, change, now)
+                is HabitChange.SetArchived -> setHabitArchived(connection, change, now)
+                is HabitChange.SetCompletion -> setHabitCompletion(connection, change, now)
+            }
+        }
+
     fun settleExpired(): MutationResult? = database.connection().use { connection ->
         connection.autoCommit = false
         try {
@@ -331,6 +415,7 @@ class StintRepository(
         context: MutationContext,
         expectedPlanRevision: Long? = null,
         expectedJournalRevision: Long? = null,
+        expectedHabitRevision: Long? = null,
         change: (Connection, Long, Long) -> Unit,
     ): MutationResult {
         validateContext(context)
@@ -339,6 +424,9 @@ class StintRepository(
         }
         if (expectedJournalRevision != null && expectedJournalRevision < 0) {
             throw ValidationException("Invalid journal revision")
+        }
+        if (expectedHabitRevision != null && expectedHabitRevision < 0) {
+            throw ValidationException("Invalid habit revision")
         }
         return database.connection().use { connection ->
             connection.autoCommit = false
@@ -357,9 +445,11 @@ class StintRepository(
                 if (settlement != null) setRevision(connection, effectiveRevision)
                 val planRevision = expectedPlanRevision?.let { lockPlanRevision(connection) }
                 val journalRevision = expectedJournalRevision?.let { lockJournalRevision(connection) }
+                val habitRevision = expectedHabitRevision?.let { lockHabitRevision(connection) }
                 val revisionMatches = when {
                     expectedPlanRevision != null -> expectedPlanRevision == planRevision
                     expectedJournalRevision != null -> expectedJournalRevision == journalRevision
+                    expectedHabitRevision != null -> expectedHabitRevision == habitRevision
                     else -> context.expectedRevision == effectiveRevision
                 }
                 if (!revisionMatches) {
@@ -379,6 +469,7 @@ class StintRepository(
                 }
                 if (planRevision != null) setPlanRevision(connection, planRevision + 1)
                 if (journalRevision != null) setJournalRevision(connection, journalRevision + 1)
+                if (habitRevision != null) setHabitRevision(connection, habitRevision + 1)
                 setRevision(connection, nextRevision)
                 val result = snapshot(connection, now)
                 connection.commit()
@@ -414,7 +505,220 @@ class StintRepository(
         recentMemos = readRecentMemos(connection),
         planRevision = readPlanRevision(connection),
         journalRevision = readJournalRevision(connection),
+        habitRevision = readHabitRevision(connection),
     )
+
+    private fun readHabitDashboard(connection: Connection, now: Long): HabitDashboard {
+        val rows = readHabits(connection, includeArchived = true).map { habit ->
+            val effectiveDate = Instant.ofEpochMilli(now).atZone(parseZone(habit.scheduleZoneId)).toLocalDate()
+            val completion = readHabitCompletion(connection, habit.id, effectiveDate)
+            HabitDashboardRow(
+                habit = habit,
+                effectiveDate = effectiveDate.toString(),
+                completion = completion,
+                missedYesterday = !effectiveDate.minusDays(1).isBefore(LocalDate.parse(habit.startsOn)) &&
+                    !hasHabitCompletion(connection, habit.id, effectiveDate.minusDays(1)),
+                currentStreakDays = habitStreak(connection, habit, effectiveDate, completion != null),
+            )
+        }
+        val refreshAt = rows.filterNot { it.habit.archived }.minOfOrNull { row ->
+            LocalDate.parse(row.effectiveDate).plusDays(1)
+                .atStartOfDay(parseZone(row.habit.scheduleZoneId)).toInstant().toEpochMilli()
+        }
+        return HabitDashboard(readHabitRevision(connection), rows, refreshAt)
+    }
+
+    private fun readHabits(connection: Connection, includeArchived: Boolean): List<Habit> =
+        connection.prepareStatement(
+            """
+            SELECT id, habit_name, regular_action, tiny_action, starts_on, schedule_zone_id, archived
+            FROM habits
+            ${if (includeArchived) "" else "WHERE archived = FALSE"}
+            ORDER BY created_at_ms, id
+            """.trimIndent(),
+        ).use { statement ->
+            statement.executeQuery().use { result ->
+                buildList {
+                    while (result.next()) add(
+                        Habit(
+                            id = result.getString("id"),
+                            name = result.getString("habit_name"),
+                            regularAction = result.getString("regular_action"),
+                            tinyAction = result.getString("tiny_action"),
+                            startsOn = result.getString("starts_on"),
+                            scheduleZoneId = result.getString("schedule_zone_id"),
+                            archived = result.getBoolean("archived"),
+                        ),
+                    )
+                }
+            }
+        }
+
+    private fun readHabit(connection: Connection, id: String, forUpdate: Boolean = false): Habit? =
+        connection.prepareStatement(
+            """
+            SELECT id, habit_name, regular_action, tiny_action, starts_on, schedule_zone_id, archived
+            FROM habits WHERE id = ?${if (forUpdate) " FOR UPDATE" else ""}
+            """.trimIndent(),
+        ).use { statement ->
+            statement.setString(1, id)
+            statement.executeQuery().use { result ->
+                if (!result.next()) null else Habit(
+                    id = result.getString("id"),
+                    name = result.getString("habit_name"),
+                    regularAction = result.getString("regular_action"),
+                    tinyAction = result.getString("tiny_action"),
+                    startsOn = result.getString("starts_on"),
+                    scheduleZoneId = result.getString("schedule_zone_id"),
+                    archived = result.getBoolean("archived"),
+                )
+            }
+        }
+
+    private fun readHabitCompletion(connection: Connection, habitId: String, date: LocalDate): HabitCompletionKind? =
+        connection.prepareStatement(
+            "SELECT completion_kind FROM habit_completions WHERE habit_id = ? AND completion_date = ?",
+        ).use { statement ->
+            statement.setString(1, habitId)
+            statement.setString(2, date.toString())
+            statement.executeQuery().use { result ->
+                if (result.next()) HabitCompletionKind.valueOf(result.getString(1)) else null
+            }
+        }
+
+    private fun hasHabitCompletion(connection: Connection, habitId: String, date: LocalDate): Boolean =
+        readHabitCompletion(connection, habitId, date) != null
+
+    private fun habitStreak(
+        connection: Connection,
+        habit: Habit,
+        effectiveDate: LocalDate,
+        completedToday: Boolean,
+    ): Int {
+        val start = LocalDate.parse(habit.startsOn)
+        var date = if (completedToday) effectiveDate else effectiveDate.minusDays(1)
+        if (date.isBefore(start)) return 0
+        var count = 0
+        connection.prepareStatement(
+            """
+            SELECT completion_date FROM habit_completions
+            WHERE habit_id = ? AND completion_date BETWEEN ? AND ?
+            ORDER BY completion_date DESC
+            """.trimIndent(),
+        ).use { statement ->
+            statement.setString(1, habit.id)
+            statement.setString(2, start.toString())
+            statement.setString(3, date.toString())
+            statement.executeQuery().use { result ->
+                while (result.next() && LocalDate.parse(result.getString(1)) == date) {
+                    count++
+                    date = date.minusDays(1)
+                }
+            }
+        }
+        return count
+    }
+
+    private fun saveHabit(connection: Connection, change: HabitChange.Save, now: Long) {
+        validateHabitId(change.id)
+        val name = change.name.trim()
+        val regularAction = change.regularAction.trim()
+        val tinyAction = change.tinyAction.trim()
+        if (name.isEmpty() || name.length > HABIT_NAME_LIMIT) {
+            throw ValidationException("Habit name must be 1 to $HABIT_NAME_LIMIT characters")
+        }
+        if (regularAction.isEmpty() || regularAction.length > HABIT_ACTION_LIMIT) {
+            throw ValidationException("Regular action must be 1 to $HABIT_ACTION_LIMIT characters")
+        }
+        if (tinyAction.isEmpty() || tinyAction.length > HABIT_ACTION_LIMIT) {
+            throw ValidationException("Tiny action must be 1 to $HABIT_ACTION_LIMIT characters")
+        }
+        val requestedZone = parseZone(change.zoneId)
+        val existing = readHabit(connection, change.id, forUpdate = true)
+        val zone = existing?.let { parseZone(it.scheduleZoneId) } ?: requestedZone
+        val today = Instant.ofEpochMilli(now).atZone(zone).toLocalDate().toString()
+        val startsOn = existing?.startsOn ?: today
+        connection.prepareStatement(
+            """
+            INSERT INTO habits(
+              id, habit_name, regular_action, tiny_action, starts_on, schedule_zone_id,
+              archived, created_at_ms, updated_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, FALSE, ?, ?)
+            ON DUPLICATE KEY UPDATE habit_name=VALUES(habit_name), regular_action=VALUES(regular_action),
+              tiny_action=VALUES(tiny_action), starts_on=VALUES(starts_on),
+              schedule_zone_id=VALUES(schedule_zone_id), updated_at_ms=VALUES(updated_at_ms)
+            """.trimIndent(),
+        ).use { statement ->
+            statement.setString(1, change.id)
+            statement.setString(2, name)
+            statement.setString(3, regularAction)
+            statement.setString(4, tinyAction)
+            statement.setString(5, startsOn)
+            statement.setString(6, zone.id)
+            statement.setLong(7, now)
+            statement.setLong(8, now)
+            statement.executeUpdate()
+        }
+    }
+
+    private fun setHabitArchived(connection: Connection, change: HabitChange.SetArchived, now: Long) {
+        validateHabitId(change.id)
+        val habit = readHabit(connection, change.id, forUpdate = true)
+            ?: throw NotFoundException("Habit was not found")
+        val startsOn = if (habit.archived && !change.archived) {
+            Instant.ofEpochMilli(now).atZone(parseZone(habit.scheduleZoneId)).toLocalDate().toString()
+        } else {
+            habit.startsOn
+        }
+        connection.prepareStatement(
+            "UPDATE habits SET archived = ?, starts_on = ?, updated_at_ms = ? WHERE id = ?",
+        ).use { statement ->
+            statement.setBoolean(1, change.archived)
+            statement.setString(2, startsOn)
+            statement.setLong(3, now)
+            statement.setString(4, change.id)
+            statement.executeUpdate()
+        }
+    }
+
+    private fun setHabitCompletion(connection: Connection, change: HabitChange.SetCompletion, now: Long) {
+        validateHabitId(change.id)
+        val habit = readHabit(connection, change.id, forUpdate = true)
+            ?: throw NotFoundException("Habit was not found")
+        if (habit.archived) throw ValidationException("An archived habit cannot be completed")
+        validatePlanDate(change.expectedDate)
+        val today = Instant.ofEpochMilli(now).atZone(parseZone(habit.scheduleZoneId)).toLocalDate().toString()
+        if (change.expectedDate != today) throw ValidationException("Habit date changed; refresh and try again")
+        if (LocalDate.parse(today).isBefore(LocalDate.parse(habit.startsOn))) {
+            throw ValidationException("Habit cannot be completed before its start date")
+        }
+        val kind = change.kind
+        if (kind == null) {
+            connection.prepareStatement(
+                "DELETE FROM habit_completions WHERE habit_id = ? AND completion_date = ?",
+            ).use { statement ->
+                statement.setString(1, habit.id)
+                statement.setString(2, today)
+                statement.executeUpdate()
+            }
+            return
+        }
+        connection.prepareStatement(
+            """
+            INSERT INTO habit_completions(habit_id, completion_date, completion_kind, completed_at_ms)
+            VALUES (?, ?, ?, ?)
+            ON DUPLICATE KEY UPDATE
+              completion_kind = IF(completion_kind = 'REGULAR', completion_kind, VALUES(completion_kind)),
+              completed_at_ms = VALUES(completed_at_ms)
+            """.trimIndent(),
+        ).use { statement ->
+            statement.setString(1, habit.id)
+            statement.setString(2, today)
+            statement.setString(3, kind.name)
+            statement.setLong(4, now)
+            statement.executeUpdate()
+        }
+    }
 
     private fun readJournalDay(connection: Connection, date: String, bounds: JournalDayBounds): JournalDay {
         val observations = readJournalObservations(connection, date)
@@ -669,6 +973,13 @@ class StintRepository(
         }
     }
 
+    private fun readHabitRevision(connection: Connection): Long = connection.createStatement().use { statement ->
+        statement.executeQuery("SELECT revision FROM habit_state WHERE id = 1").use { result ->
+            check(result.next()) { "habit_state is missing" }
+            result.getLong(1)
+        }
+    }
+
     private fun readRecentMemos(connection: Connection): List<String> = connection.createStatement().use { statement ->
         statement.executeQuery(
             """
@@ -890,6 +1201,13 @@ class StintRepository(
         }
     }
 
+    private fun lockHabitRevision(connection: Connection): Long = connection.createStatement().use { statement ->
+        statement.executeQuery("SELECT revision FROM habit_state WHERE id=1 FOR UPDATE").use { result ->
+            check(result.next()) { "habit_state is missing" }
+            result.getLong(1)
+        }
+    }
+
     private fun setRevision(connection: Connection, revision: Long) {
         connection.prepareStatement("UPDATE app_state SET revision=? WHERE id=1").use { statement ->
             statement.setLong(1, revision)
@@ -908,6 +1226,13 @@ class StintRepository(
         connection.prepareStatement("UPDATE journal_state SET revision=? WHERE id=1").use { statement ->
             statement.setLong(1, revision)
             check(statement.executeUpdate() == 1) { "journal_state is missing" }
+        }
+    }
+
+    private fun setHabitRevision(connection: Connection, revision: Long) {
+        connection.prepareStatement("UPDATE habit_state SET revision=? WHERE id=1").use { statement ->
+            statement.setLong(1, revision)
+            check(statement.executeUpdate() == 1) { "habit_state is missing" }
         }
     }
 
@@ -971,6 +1296,19 @@ class StintRepository(
                 null
             }
         } ?: ZoneId.systemDefault()
+    }
+
+    private fun parseZone(value: String): ZoneId {
+        if (value.isBlank() || value.length > 64) throw ValidationException("Invalid time zone")
+        return try {
+            ZoneId.of(value)
+        } catch (_: DateTimeException) {
+            throw ValidationException("Invalid time zone")
+        }
+    }
+
+    private fun validateHabitId(id: String) {
+        if (!id.matches(Regex("[A-Za-z0-9_-]{1,64}"))) throw ValidationException("Invalid habit id")
     }
 
     private fun validatePlanDate(date: String) {

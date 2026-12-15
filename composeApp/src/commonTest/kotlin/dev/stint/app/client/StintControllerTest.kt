@@ -8,6 +8,12 @@ import dev.stint.shared.DayPlan
 import dev.stint.shared.FocusCycle
 import dev.stint.shared.FocusSession
 import dev.stint.shared.HourPlan
+import dev.stint.shared.Habit
+import dev.stint.shared.HabitChange
+import dev.stint.shared.HabitCompletionKind
+import dev.stint.shared.HabitDashboard
+import dev.stint.shared.HabitDashboardRow
+import dev.stint.shared.HabitMutationRequest
 import dev.stint.shared.JournalChange
 import dev.stint.shared.JournalDay
 import dev.stint.shared.JournalMutationRequest
@@ -1411,6 +1417,150 @@ class StintControllerTest {
 
             assertEquals(2, reads)
             assertEquals(updatedSession.memo, refreshed.journal.day?.sessions?.single()?.memo)
+        } finally {
+            releaseFirstRead.complete(Unit)
+            controller.close()
+        }
+    }
+
+    @Test
+    fun `habit mutation acknowledges only after the updated dashboard is loaded`() = runBlocking {
+        val habit = Habit(
+            id = "reading",
+            name = "독서",
+            regularAction = "10쪽 읽기",
+            tinyAction = "1쪽 읽기",
+            startsOn = "2026-12-12",
+            scheduleZoneId = "Asia/Seoul",
+        )
+        val initialSnapshot = snapshot(1_000L, 1).copy(habitRevision = 1)
+        val initialDashboard = HabitDashboard(
+            revision = 1,
+            rows = listOf(HabitDashboardRow(habit, "2026-12-15", currentStreakDays = 3)),
+        )
+        val change = HabitChange.SetCompletion(
+            id = habit.id,
+            expectedDate = "2026-12-15",
+            kind = HabitCompletionKind.TINY,
+        )
+        val savedDashboard = HabitDashboard(
+            revision = 2,
+            rows = listOf(
+                HabitDashboardRow(
+                    habit = habit,
+                    effectiveDate = "2026-12-15",
+                    completion = HabitCompletionKind.TINY,
+                    currentStreakDays = 4,
+                ),
+            ),
+        )
+        var reads = 0
+        var writes = 0
+        var mutation: HabitMutationRequest? = null
+        val mutationStarted = CompletableDeferred<Unit>()
+        val releaseMutation = CompletableDeferred<Unit>()
+        val controller = StintController(
+            client = client { request ->
+                when {
+                    request.url.encodedPath.endsWith("/v1/snapshot") -> jsonResponse(initialSnapshot)
+                    request.url.encodedPath.endsWith("/v1/habits") && request.method == HttpMethod.Put -> {
+                        writes += 1
+                        mutation = json.decodeFromString(request.body.text())
+                        mutationStarted.complete(Unit)
+                        releaseMutation.await()
+                        jsonResponse(initialSnapshot.copy(revision = 2, habitRevision = 2))
+                    }
+                    request.url.encodedPath.endsWith("/v1/habits") -> {
+                        reads += 1
+                        jsonResponse(if (reads == 1) initialDashboard else savedDashboard)
+                    }
+                    else -> error("Unexpected request ${request.method} ${request.url}")
+                }
+            },
+            localStore = FakeStore(settings(), initialSnapshot),
+            clock = { 1_000L },
+            newId = { "habit-command" },
+            realtimeEnabled = false,
+        )
+        try {
+            withTimeout(2_000) { controller.state.first { it.connection == ConnectionStatus.CONNECTED } }
+            controller.setHabitsOpen(true)
+            withTimeout(2_000) { controller.state.first { it.habits.dashboard == initialDashboard } }
+
+            controller.saveHabitChange(change, expectedHabitRevision = 1)
+            withTimeout(2_000) { mutationStarted.await() }
+            withTimeout(2_000) { controller.state.first { it.habits.saving } }
+            controller.saveHabitChange(change, expectedHabitRevision = 1)
+            releaseMutation.complete(Unit)
+            val completed = withTimeout(2_000) {
+                controller.state.first { it.habits.lastSavedChange == change }
+            }
+
+            assertEquals(savedDashboard, completed.habits.dashboard)
+            assertEquals(change, mutation?.change)
+            assertEquals(1L, mutation?.expectedHabitRevision)
+            assertEquals(1, writes)
+            assertEquals(2, reads)
+            assertFalse(completed.habits.saving)
+            assertNull(completed.habits.error)
+        } finally {
+            releaseMutation.complete(Unit)
+            controller.close()
+        }
+    }
+
+    @Test
+    fun `habit read follows a newer snapshot marker before becoming current`() = runBlocking {
+        val habit = Habit(
+            id = "reading",
+            name = "독서",
+            regularAction = "10쪽 읽기",
+            tinyAction = "1쪽 읽기",
+            startsOn = "2026-12-12",
+            scheduleZoneId = "Asia/Seoul",
+        )
+        val initialSnapshot = snapshot(1_000L, 1).copy(habitRevision = 1)
+        val updatedSnapshot = initialSnapshot.copy(revision = 2, habitRevision = 2)
+        val stale = HabitDashboard(1, listOf(HabitDashboardRow(habit, "2026-12-15", currentStreakDays = 3)))
+        val current = HabitDashboard(2, listOf(HabitDashboardRow(habit, "2026-12-15", currentStreakDays = 4)))
+        val firstReadStarted = CompletableDeferred<Unit>()
+        val releaseFirstRead = CompletableDeferred<Unit>()
+        var reads = 0
+        val controller = StintController(
+            client = client { request ->
+                when {
+                    request.url.encodedPath.endsWith("/v1/snapshot") -> jsonResponse(initialSnapshot)
+                    request.url.encodedPath.endsWith("/v1/sessions/session-1/memo") -> jsonResponse(updatedSnapshot)
+                    request.url.encodedPath.endsWith("/v1/habits") -> {
+                        reads += 1
+                        if (reads == 1) {
+                            firstReadStarted.complete(Unit)
+                            releaseFirstRead.await()
+                            jsonResponse(stale)
+                        } else {
+                            jsonResponse(current)
+                        }
+                    }
+                    else -> error("Unexpected request ${request.method} ${request.url}")
+                }
+            },
+            localStore = FakeStore(settings(), initialSnapshot),
+            clock = { 1_000L },
+            newId = { "habit-marker-$reads" },
+            realtimeEnabled = false,
+        )
+        try {
+            withTimeout(2_000) { controller.state.first { it.connection == ConnectionStatus.CONNECTED } }
+            controller.setHabitsOpen(true)
+            withTimeout(2_000) { firstReadStarted.await() }
+
+            controller.saveMemo("session-1", "메모")
+            withTimeout(2_000) { controller.state.first { it.snapshot?.habitRevision == 2L } }
+            releaseFirstRead.complete(Unit)
+            val refreshed = withTimeout(2_000) { controller.state.first { it.habits.dashboard == current } }
+
+            assertEquals(2, reads)
+            assertEquals(4, refreshed.habits.dashboard?.rows?.single()?.currentStreakDays)
         } finally {
             releaseFirstRead.complete(Unit)
             controller.close()

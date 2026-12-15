@@ -35,6 +35,15 @@ data class ClientState(
     val background: AppBackground = AppBackground.CREAM,
     val planning: PlanningState = PlanningState(),
     val journal: JournalState = JournalState(),
+    val habits: HabitState = HabitState(),
+)
+
+data class HabitState(
+    val dashboard: HabitDashboard? = null,
+    val loading: Boolean = false,
+    val saving: Boolean = false,
+    val error: String? = null,
+    val lastSavedChange: HabitChange? = null,
 )
 
 data class JournalState(
@@ -73,6 +82,9 @@ interface ClientController {
     fun savePlanDefault(cycle: PlanCycle, expectedPlanRevision: Long)
     fun selectJournalDate(date: String?, zoneId: String)
     fun saveJournalChange(date: String, zoneId: String, change: JournalChange, expectedJournalRevision: Long)
+    fun setHabitsOpen(open: Boolean)
+    fun refreshHabits()
+    fun saveHabitChange(change: HabitChange, expectedHabitRevision: Long)
     fun refresh()
     fun dismissMessage()
     fun setClockStyle(style: TimerClockStyle)

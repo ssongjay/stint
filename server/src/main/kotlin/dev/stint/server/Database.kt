@@ -106,6 +106,8 @@ class Database(private val config: ServerConfig) : AutoCloseable {
         ).use { it.executeUpdate() }
         connection.prepareStatement("INSERT IGNORE INTO journal_state(id, revision) VALUES (1, 0)")
             .use { it.executeUpdate() }
+        connection.prepareStatement("INSERT IGNORE INTO habit_state(id, revision) VALUES (1, 0)")
+            .use { it.executeUpdate() }
         connection.prepareStatement(
             """
             INSERT IGNORE INTO timer_state(
@@ -301,6 +303,36 @@ class Database(private val config: ServerConfig) : AutoCloseable {
           item_ids TEXT NOT NULL,
           updated_at_ms BIGINT NOT NULL,
           PRIMARY KEY(journal_date, minute_of_day)
+        ) ENGINE=InnoDB
+        """.trimIndent(),
+        """
+        CREATE TABLE IF NOT EXISTS habit_state (
+          id TINYINT PRIMARY KEY,
+          revision BIGINT NOT NULL
+        ) ENGINE=InnoDB
+        """.trimIndent(),
+        """
+        CREATE TABLE IF NOT EXISTS habits (
+          id VARCHAR(64) PRIMARY KEY,
+          habit_name VARCHAR(40) NOT NULL,
+          regular_action VARCHAR(120) NOT NULL,
+          tiny_action VARCHAR(120) NOT NULL,
+          starts_on CHAR(10) NOT NULL,
+          schedule_zone_id VARCHAR(64) NOT NULL,
+          archived BOOLEAN NOT NULL DEFAULT FALSE,
+          created_at_ms BIGINT NOT NULL,
+          updated_at_ms BIGINT NOT NULL
+        ) ENGINE=InnoDB
+        """.trimIndent(),
+        """
+        CREATE TABLE IF NOT EXISTS habit_completions (
+          habit_id VARCHAR(64) NOT NULL,
+          completion_date CHAR(10) NOT NULL,
+          completion_kind VARCHAR(16) NOT NULL,
+          completed_at_ms BIGINT NOT NULL,
+          PRIMARY KEY(habit_id, completion_date),
+          CONSTRAINT fk_habit_completion_habit FOREIGN KEY (habit_id) REFERENCES habits(id),
+          INDEX idx_habit_completion_date(completion_date)
         ) ENGINE=InnoDB
         """.trimIndent(),
     )
