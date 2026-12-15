@@ -15,6 +15,7 @@ __pycache__/
 # Personal planning, verification and host deployment remain local.
 /CLAUDE.md
 /docs/*
+!/docs/COMMIT_CONVENTION.md
 !/docs/DATA_MODEL.md
 !/docs/IMPLEMENTATION.md
 !/docs/INSTALL.md
