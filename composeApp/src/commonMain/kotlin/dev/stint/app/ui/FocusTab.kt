@@ -855,9 +855,9 @@ internal fun TodayLedger(
 internal fun LedgerRow(session: FocusSession, subject: Subject?, nowEpochMs: Long, onMemo: (String, String) -> Unit, canEdit: Boolean, recentMemos: List<String>) {
     var editing by rememberSaveable(session.id) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().padding(vertical = 18.dp)) {
+        Text(session.localTimeRange(), style = MaterialTheme.typography.labelMedium, color = InkMuted)
+        Spacer(Modifier.height(4.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(formatLocalTime(session.startedAtEpochMs), style = MaterialTheme.typography.labelMedium, color = InkMuted)
-            Spacer(Modifier.width(12.dp))
             Box(Modifier.size(8.dp).clip(CircleShape).background(parseSubjectColor(subject?.colorHex ?: "466B57")))
             Spacer(Modifier.width(8.dp))
             Text(subject?.name ?: "보관된 주제", style = MaterialTheme.typography.titleMedium)

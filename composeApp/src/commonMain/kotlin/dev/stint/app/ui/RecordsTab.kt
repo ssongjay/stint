@@ -1,6 +1,5 @@
 package dev.stint.app.ui
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -21,9 +20,15 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.PlainTooltip
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TooltipAnchorPosition
+import androidx.compose.material3.TooltipBox
+import androidx.compose.material3.TooltipDefaults
+import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -33,7 +38,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -73,10 +77,11 @@ internal fun StatisticsTab(
     val period = RecordPeriod.entries.firstOrNull { it.name == periodName } ?: RecordPeriod.WEEK
     val today = localDate(nowEpochMs)
     val startDate = today.minus(period.days - 1, DateTimeUnit.DAY)
-    val filtered = snapshot?.sessions.orEmpty()
-        .filter { it.localDay() >= startDate && it.localDay() <= today }
-        .filter { allSubjects || it.subjectId == selectedSubjectId }
+    val subjectSessions = snapshot?.sessions.orEmpty().filter { allSubjects || it.subjectId == selectedSubjectId }
+    val filtered = subjectSessions.filter { it.localDay() in startDate..today }
         .sortedByDescending { it.startedAtEpochMs }
+    val dailySeconds = subjectSessions.groupingBy(FocusSession::localDay)
+        .fold(0) { total, session -> total + session.durationSeconds }
     val connected = state.connection == ConnectionStatus.CONNECTED && !state.working
 
     val overview: @Composable (Modifier, Boolean) -> Unit = { modifier, scrollable ->
@@ -111,11 +116,11 @@ internal fun StatisticsTab(
             Spacer(Modifier.height(4.dp))
             Text("색이 짙을수록 오래 머문 날이에요.", color = InkMuted, style = MaterialTheme.typography.bodyMedium)
             Spacer(Modifier.height(20.dp))
-            ActivityHeatmap(snapshot?.sessions.orEmpty().filter { allSubjects || it.subjectId == selectedSubjectId }, today)
+            ActivityHeatmap(dailySeconds, today)
             Spacer(Modifier.height(34.dp))
             Text("지난 7일", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(18.dp))
-            WeekBars(snapshot?.sessions.orEmpty().filter { allSubjects || it.subjectId == selectedSubjectId }, today)
+            WeekBars(dailySeconds, today)
         }
     }
 
@@ -250,63 +255,91 @@ private fun Metric(label: String, value: String, modifier: Modifier) {
 }
 
 @Composable
-private fun ActivityHeatmap(sessions: List<FocusSession>, today: LocalDate) {
+private fun ActivityHeatmap(dailySeconds: Map<LocalDate, Int>, today: LocalDate) {
     val days = (34 downTo 0).map { today.minus(it, DateTimeUnit.DAY) }
-    val durations = days.map { date -> sessions.filter { it.localDay() == date }.sumOf { it.durationSeconds } }
-    val max = durations.maxOrNull()?.coerceAtLeast(1) ?: 1
+    val durations = days.map { dailySeconds[it] ?: 0 }
+    val max = (durations.maxOrNull() ?: 0).coerceAtLeast(1)
     val activeDays = durations.count { it > 0 }
-    Canvas(
-        Modifier.fillMaxWidth().height(112.dp).semantics {
+    val gap = 6.dp
+    BoxWithConstraints(
+        modifier = Modifier.fillMaxWidth().height(112.dp).semantics {
             contentDescription = "최근 5주 중 ${activeDays}일에 집중 기록이 있어요."
         },
+        contentAlignment = Alignment.TopEnd,
     ) {
-        val columns = 5
-        val rows = 7
-        val gap = 6.dp.toPx()
-        val cell = minOf((size.width - gap * (columns - 1)) / columns, (size.height - gap * (rows - 1)) / rows)
-        val startX = size.width - (cell * columns + gap * (columns - 1))
-        durations.forEachIndexed { index, duration ->
-            val column = index / rows
-            val row = index % rows
-            val fraction = duration.toFloat() / max
-            val color = when {
-                duration == 0 -> Rule.copy(alpha = 0.35f)
-                fraction < 0.34f -> ForestWash
-                fraction < 0.68f -> Forest.copy(alpha = 0.58f)
-                else -> Forest
+        val cell = minOf((maxWidth - gap * 4) / 5, (maxHeight - gap * 6) / 7).coerceAtLeast(0.dp)
+        Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
+            days.chunked(7).forEach { week ->
+                Column(verticalArrangement = Arrangement.spacedBy(gap)) {
+                    week.forEach { date ->
+                        val seconds = dailySeconds[date] ?: 0
+                        val fraction = seconds.toFloat() / max
+                        val color = when {
+                            seconds == 0 -> Rule.copy(alpha = 0.35f)
+                            fraction < 0.34f -> ForestWash
+                            fraction < 0.68f -> Forest.copy(alpha = 0.58f)
+                            else -> Forest
+                        }
+                        StatisticsDayTooltip(date, seconds) {
+                            Box(Modifier.size(cell).background(color, RoundedCornerShape(3.dp)))
+                        }
+                    }
+                }
             }
-            drawRoundRect(
-                color = color,
-                topLeft = androidx.compose.ui.geometry.Offset(startX + column * (cell + gap), row * (cell + gap)),
-                size = androidx.compose.ui.geometry.Size(cell, cell),
-                cornerRadius = CornerRadius(3.dp.toPx()),
-            )
         }
     }
 }
 
 @Composable
-private fun WeekBars(sessions: List<FocusSession>, today: LocalDate) {
+private fun WeekBars(dailySeconds: Map<LocalDate, Int>, today: LocalDate) {
     val days = (6 downTo 0).map { today.minus(it, DateTimeUnit.DAY) }
-    val durations = days.map { date -> sessions.filter { it.localDay() == date }.sumOf { it.durationSeconds } }
-    val max = durations.maxOrNull()?.coerceAtLeast(1) ?: 1
+    val max = (days.maxOfOrNull { dailySeconds[it] ?: 0 } ?: 0).coerceAtLeast(1)
     Row(Modifier.fillMaxWidth().height(130.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        days.forEachIndexed { index, date ->
-            Column(Modifier.weight(1f).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally) {
-                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.BottomCenter) {
-                    Box(
-                        Modifier
-                            .fillMaxWidth(0.46f)
-                            .fillMaxHeight((durations[index].toFloat() / max).coerceAtLeast(if (durations[index] > 0) 0.06f else 0f))
-                            .clip(RoundedCornerShape(topStart = 4.dp, topEnd = 4.dp))
-                            .background(if (date == today) Clay else Forest.copy(alpha = 0.72f)),
-                    )
+        days.forEach { date ->
+            val seconds = dailySeconds[date] ?: 0
+            val fraction = (seconds.toFloat() / max).coerceAtLeast(if (seconds > 0) 0.06f else 0f)
+            Box(Modifier.weight(1f).fillMaxHeight()) {
+                StatisticsDayTooltip(date, seconds) {
+                    Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.BottomCenter) {
+                            Box(
+                                Modifier
+                                    .fillMaxWidth(0.46f)
+                                    .fillMaxHeight(fraction)
+                                    .clip(RoundedCornerShape(topStart = 4.dp, topEnd = 4.dp))
+                                    .background(if (date == today) Clay else Forest.copy(alpha = 0.72f)),
+                            )
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Text(weekdayKorean(date), color = if (date == today) Ink else InkMuted, style = MaterialTheme.typography.labelSmall)
+                    }
                 }
-                Spacer(Modifier.height(8.dp))
-                Text(weekdayKorean(date), color = if (date == today) Ink else InkMuted, style = MaterialTheme.typography.labelSmall)
             }
         }
     }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun StatisticsDayTooltip(
+    date: LocalDate,
+    seconds: Int,
+    content: @Composable () -> Unit,
+) {
+    val dayLabel = "${date.year}년 ${date.monthDay()} ${weekdayKorean(date)}요일"
+    val durationLabel = "집중 ${formatDuration(seconds)}"
+    TooltipBox(
+        positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
+        tooltip = {
+            PlainTooltip(containerColor = ForestDeep, contentColor = PaperRaised) {
+                Text("$dayLabel\n$durationLabel")
+            }
+        },
+        state = rememberTooltipState(isPersistent = true),
+        modifier = Modifier.semantics { contentDescription = "$dayLabel, $durationLabel" },
+        focusable = false,
+        content = content,
+    )
 }
 
 @Composable

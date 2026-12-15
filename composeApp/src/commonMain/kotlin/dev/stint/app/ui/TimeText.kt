@@ -2,6 +2,7 @@ package dev.stint.app.ui
 
 import dev.stint.shared.FocusSession
 import kotlinx.datetime.LocalDate
+import kotlinx.datetime.LocalTime
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import kotlin.time.Instant
@@ -37,14 +38,23 @@ internal fun localDateTime(epochMs: Long) =
 
 internal fun localDate(epochMs: Long): LocalDate = localDateTime(epochMs).date
 
-internal fun formatLocalTime(epochMs: Long): String {
-    val time = localDateTime(epochMs).time
-    return "${time.hour.toString().padStart(2, '0')}:${time.minute.toString().padStart(2, '0')}"
-}
+internal fun formatLocalTime(epochMs: Long): String = localDateTime(epochMs).time.hourMinute()
 
-internal fun formatLocalDate(epochMs: Long): String {
-    val date = localDate(epochMs)
-    return "${date.month.ordinal + 1}월 ${date.day}일"
+private fun LocalTime.hourMinute(): String =
+    "${hour.toString().padStart(2, '0')}:${minute.toString().padStart(2, '0')}"
+
+internal fun formatLocalDate(epochMs: Long): String = localDate(epochMs).monthDay()
+
+internal fun LocalDate.monthDay(): String = "${month.ordinal + 1}월 ${day}일"
+
+@OptIn(kotlin.time.ExperimentalTime::class)
+internal fun FocusSession.localTimeRange(timeZone: TimeZone = TimeZone.currentSystemDefault()): String {
+    val start = Instant.fromEpochMilliseconds(startedAtEpochMs).toLocalDateTime(timeZone)
+    val end = Instant.fromEpochMilliseconds(endedAtEpochMs).toLocalDateTime(timeZone)
+    val startTime = start.time.hourMinute()
+    val endTime = end.time.hourMinute()
+    return if (start.date == end.date) "$startTime–$endTime"
+    else "${start.date.monthDay()} $startTime–${end.date.monthDay()} $endTime"
 }
 
 internal fun relativeTime(epochMs: Long, nowEpochMs: Long): String {
