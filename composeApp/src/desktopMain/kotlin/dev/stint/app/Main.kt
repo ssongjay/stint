@@ -1,11 +1,13 @@
 package dev.stint.app
 
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.input.key.Key
@@ -30,7 +32,9 @@ import io.ktor.serialization.kotlinx.json.json
 import kotlinx.serialization.json.Json
 import kotlinx.coroutines.runBlocking
 import java.awt.Dimension
+import java.awt.Desktop
 import java.awt.Point
+import java.awt.desktop.AppReopenedListener
 import java.util.UUID
 
 fun main() {
@@ -60,9 +64,15 @@ private fun stintApplication() = application {
     var selectedSubjectId by rememberSaveable { mutableStateOf<String?>(null) }
     val selectSubject: (String) -> Unit = { id -> selectedSubjectId = id }
     val windowState = rememberWindowState(size = DpSize(1100.dp, 780.dp))
+    val showMainWindow = {
+        timerPopoverAnchor = null
+        windowState.isMinimized = false
+        windowVisible = true
+    }
+    DesktopReopenHandler(showMainWindow)
     val menuBarAvailable = DesktopMenuBar(
         controller = controller,
-        onOpen = { windowVisible = true },
+        onOpen = showMainWindow,
         onQuit = {
             runBlocking { completionNotifications.close() }
             exitApplication()
@@ -91,7 +101,7 @@ private fun stintApplication() = application {
             controller = controller,
             anchor = anchor,
             onDismiss = { timerPopoverAnchor = null },
-            onOpen = { windowVisible = true },
+            onOpen = showMainWindow,
             onQuit = {
                 runBlocking { completionNotifications.close() }
                 exitApplication()
@@ -123,6 +133,19 @@ private fun stintApplication() = application {
                 onSelectSubject = selectSubject,
             )
         }
+    }
+}
+
+@Composable
+internal fun DesktopReopenHandler(onReopen: () -> Unit) {
+    val reopen by rememberUpdatedState(onReopen)
+    DisposableEffect(Unit) {
+        val desktop = if (Desktop.isDesktopSupported()) {
+            Desktop.getDesktop().takeIf { it.isSupported(Desktop.Action.APP_EVENT_REOPENED) }
+        } else null
+        val listener = AppReopenedListener { reopen() }
+        desktop?.addAppEventListener(listener)
+        onDispose { desktop?.removeAppEventListener(listener) }
     }
 }
 
